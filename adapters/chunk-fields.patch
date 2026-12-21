@@ -1,0 +1,22 @@
+--- a/Hosts.java
++++ b/Hosts.java
+@@ -203,7 +203,7 @@
+         ChunkAccess chunk =
+                 owner instanceof ChunkAccess c ? c : ((WorldGenLevel) owner).getChunk(p);
+         int cx = p.getX() >> 4, cz = p.getZ() >> 4;
+-        if (chunk.getPos().x() != cx || chunk.getPos().z() != cz)
++        if (chunk.getPos().x != cx || chunk.getPos().z != cz)
+             throw new IllegalStateException("foreign host");
+         int i = index(p, chunk.getMinY());
+         if ((i & ~INDEX) != 0) throw new IllegalStateException("height");
+--- a/Projection.java
++++ b/Projection.java
+@@ -190,7 +190,7 @@
+             if (safe != p.getTag())
+                 return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
+         } else if (msg instanceof ClientboundForgetLevelChunkPacket p) {
+-            owner.forget(p.pos().x(), p.pos().z());
++            owner.forget(p.pos().x, p.pos().z);
+         } else if (msg instanceof ClientboundLoginPacket
+                 || msg instanceof ClientboundRespawnPacket) {
+             var spawn =

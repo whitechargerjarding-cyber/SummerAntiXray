@@ -1,0 +1,10 @@
+--- a/Projection.java
++++ b/Projection.java
+@@ -174,7 +174,6 @@
+                 return new ClientboundLevelParticlesPacket(
+                         particle,
+                         p.isOverrideLimiter(),
+-                        p.alwaysShow(),
+                         p.getX(),
+                         p.getY(),
+                         p.getZ(),

@@ -1,0 +1,2 @@
+*.java text eol=lf
+adapters/*.patch text eol=lf

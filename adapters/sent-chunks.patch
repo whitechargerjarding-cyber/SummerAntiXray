@@ -1,0 +1,21 @@
+--- a/SummerAntiXray.java
++++ b/SummerAntiXray.java
+@@ -350,14 +350,12 @@
+                                             level.dimension().location().toString())) {
+                                 long prior = v.gap;
+                                 v.gap = Long.MIN_VALUE;
+-                                var loader = handle.moonrise$getChunkLoader();
+-                                if (loader != null
+-                                        && loader.getSentChunksRaw().size() > v.columns.size()) {
++                                var loader = player.getSentChunkKeys();
++                                if (loader != null && loader.size() > v.columns.size()) {
+                                     int cx = eye.getBlockX() >> 4, cz = eye.getBlockZ() >> 4;
+                                     int best = Integer.MAX_VALUE, bx = 0, bz = 0;
+-                                    for (var it = loader.getSentChunksRaw().iterator();
+-                                            it.hasNext(); ) {
+-                                        long k = it.nextLong();
++                                    for (var it = loader.iterator(); it.hasNext(); ) {
++                                        long k = it.next();
+                                         int x = (int) k, z = (int) (k >> 32);
+                                         int d = (cx - x) * (cx - x) + (cz - z) * (cz - z);
+                                         if (d >= best

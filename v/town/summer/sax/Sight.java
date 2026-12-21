@@ -1,0 +1,265 @@
+package town.summer.sax;
+
+import static town.summer.sax.SummerAntiXray.PASS;
+import static town.summer.sax.View.key;
+
+import net.minecraft.world.phys.AABB;
+
+/**
+ * Thread-confined ray traversal. The scheduler tracks reads, packet and diagnostic probes never do.
+ */
+public final class Sight {
+    private final View view;
+    private final SummerAntiXray plugin;
+    private final boolean track;
+
+    Sight(View view, boolean track) {
+        this.view = view;
+        this.track = track;
+        this.plugin = view.plugin;
+    }
+
+    public double ox, oy, oz;
+
+    void begin(View.Eye e) {
+        rule = plugin.rules.current();
+        ox = e.x();
+        oy = e.y();
+        oz = e.z();
+        blocker = previousBlocker = eyeClear = false;
+    }
+
+    // Four-by-four direct cache scoped to one scheduler grant. A tag is mandatory
+    // because the same slot can refer to distant columns during a sweep.
+    final Tracked[] recent = new Tracked[16];
+    private final long[] tags = new long[16];
+    Tracked cached;
+    private long cachedKey;
+    boolean eyeClear;
+    int reads, rayCount;
+    public int rejected;
+
+    int get(int x, int y, int z) {
+        reads++;
+        long k = key(x >> 4, z >> 4);
+        Tracked c = cached;
+        if (c == null || cachedKey != k) {
+            int slot = ((x >> 4) & 3) | ((z >> 2) & 12);
+            c = recent[slot];
+            if (c == null || tags[slot] != k) {
+                c = view.columns.get(k);
+                recent[slot] = c;
+                tags[slot] = k;
+            }
+            cachedKey = k;
+            cached = c;
+        }
+        if (c == null) {
+            if (track) view.invalidateNegative();
+            else missing = true;
+            return -1;
+        }
+        int index = c.index(x, y, z);
+        long bit = 1L << (index >>> 12);
+        if (track && (c.traversed & bit) == 0) c.traversed |= bit;
+        return c.get(index);
+    }
+
+    public boolean opaque(int x, int y, int z) {
+        int id = get(x, y, z);
+        return id < 0 || plugin.shapes[id] == null;
+    }
+
+    boolean sealed(int x, int y, int z) {
+        return opaque(x + 1, y, z)
+                && opaque(x - 1, y, z)
+                && opaque(x, y + 1, z)
+                && opaque(x, y - 1, z)
+                && opaque(x, y, z + 1)
+                && opaque(x, y, z - 1);
+    }
+
+    // A full cube which stopped the preceding ray can shadow a neighboring ore.
+    // Reuse it only within the same immutable-eye grant. At parameter t the whole
+    // target cube has side t. Strict containment proves all sample rays blocked.
+    public boolean shadow, blocker, centerHit;
+    public double bx, by, bz, px, py, pz;
+    public boolean previousBlocker;
+    boolean diagnostic, missing;
+    String firstBlock;
+    private Rule rule;
+
+    public interface Rule {
+        boolean visible(Sight sight, int x, int y, int z);
+
+        boolean buried(Sight sight, int x, int y, int z);
+    }
+
+    boolean visible(int x, int y, int z) {
+        return evaluate(x, y, z, false);
+    }
+
+    boolean buried(int x, int y, int z) {
+        return evaluate(x, y, z, true);
+    }
+
+    private boolean evaluate(int x, int y, int z, boolean section) {
+        try {
+            return section ? rule.buried(this, x, y, z) : rule.visible(this, x, y, z);
+        } catch (RuntimeException | LinkageError e) {
+            if (rule instanceof RayKernel) throw e;
+            plugin.rules.failed(rule);
+            return false;
+        }
+    }
+
+    private static double delta(double s, double d, int b) {
+        return d == 0 ? Double.POSITIVE_INFINITY : ((d < 0 ? b : b + 1) - s) / d;
+    }
+
+    // Segment vs shrunken unit box, via the three slab axes and three
+    // segment cross axes. A cached full block can only veto, never disclose.
+    private static boolean crosses(double x, double y, double z, double a, double b, double c) {
+        double ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+        return Math.abs(2 * a - x) < ax + .999999
+                && Math.abs(2 * b - y) < ay + .999999
+                && Math.abs(2 * c - z) < az + .999999
+                && Math.abs(a * y - b * x) <= .499999 * (ax + ay)
+                && Math.abs(a * z - c * x) <= .499999 * (ax + az)
+                && Math.abs(b * z - c * y) <= .499999 * (ay + az);
+    }
+
+    public boolean ray(int tx, int ty, int tz, double x, double y, double z, boolean center) {
+        double dx = x - ox, dy = y - oy, dz = z - oz;
+        // Do not reject the target itself. A witness is valid for this eye/grant only.
+        if (blocker
+                && (centerHit
+                        || Math.abs(tx + .5 - ox - bx) > .5
+                        || Math.abs(ty + .5 - oy - by) > .5
+                        || Math.abs(tz + .5 - oz - bz) > .5)
+                && crosses(dx, dy, dz, bx, by, bz)) {
+            rejected++;
+            return false;
+        }
+        rayCount++;
+        int a = (int) Math.floor(ox), b = (int) Math.floor(oy), c = (int) Math.floor(oz);
+        double nx = delta(ox, dx, a), ny = delta(oy, dy, b), nz = delta(oz, dz, c);
+        double ix = Math.abs(1 / dx), iy = Math.abs(1 / dy), iz = Math.abs(1 / dz);
+        // Reuse a directly indexed slice only until the ray leaves it.
+        // Edited columns stay on the overlay path. A concurrent edit fences publication.
+        Column.Section slice = null;
+        byte[] raw = null;
+        int sx = 0, sy = 0, sz = 0;
+        boolean empty = false;
+        double entry = 0;
+        for (int n = 0; n < 1024; n++) {
+            if (a == tx && b == ty && c == tz) return true;
+            // Reuse the eye cell only within this grant. Publication still validates camera and
+            // revision.
+            if (n != 0 || !eyeClear) {
+                AABB[] boxes;
+                if (slice != null && ((a ^ sx) | (b ^ sy) | (c ^ sz)) >>> 4 == 0) {
+                    if (empty) boxes = PASS;
+                    else {
+                        reads++;
+                        boxes =
+                                plugin.shapes[
+                                        slice.get(
+                                                raw, ((b & 15) << 8) | ((c & 15) << 4) | (a & 15))];
+                    }
+                } else {
+                    int id = get(a, b, c);
+                    if (id < 0) return false;
+                    boxes = plugin.shapes[id];
+                    slice = null;
+                    if (cached.edits == null) {
+                        Column col = cached.shared.column;
+                        sx = a;
+                        sy = b;
+                        sz = c;
+                        slice = col.slices[(b - col.minimum) >>> 4];
+                        raw = col.raw;
+                        empty = slice.width == 0 && boxes == PASS;
+                    }
+                }
+                if (boxes == null) {
+                    if (diagnostic && firstBlock == null) firstBlock = a + "," + b + "," + c;
+                    if (blocker && (bx != a + .5 - ox || by != b + .5 - oy || bz != c + .5 - oz)) {
+                        px = bx;
+                        py = by;
+                        pz = bz;
+                        previousBlocker = true;
+                    }
+                    blocker = true;
+                    bx = a + .5 - ox;
+                    by = b + .5 - oy;
+                    bz = c + .5 - oz;
+                    if (center) {
+                        // At the same interpolation time, rays to every point of
+                        // the ore are inside a cube of side t. Require strict containment.
+                        double t = (entry + Math.min(1, Math.min(nx, Math.min(ny, nz)))) * .5;
+
+                        centerHit = true;
+                        double margin = .5 * (1 - t) - 1e-7;
+                        shadow =
+                                margin > 0
+                                        && Math.abs(ox - a + dx * t - .5) < margin
+                                        && Math.abs(oy - b + dy * t - .5) < margin
+                                        && Math.abs(oz - c + dz * t - .5) < margin;
+                    }
+                    return false;
+                }
+                if (n == 0 && boxes.length == 0) eyeClear = true;
+                for (AABB box : boxes)
+                    if (intersects(box, ox - a, oy - b, oz - c, dx, dy, dz)) {
+                        return false;
+                    }
+            }
+            // Ties touch a voxel edge. Refuse the ambiguous ray; other samples may pass.
+            double t = Math.min(nx, Math.min(ny, nz));
+            if (t > 1 || (nx == t ? 1 : 0) + (ny == t ? 1 : 0) + (nz == t ? 1 : 0) > 1)
+                return false;
+            entry = t;
+            if (nx == t) {
+                a += dx < 0 ? -1 : 1;
+                nx += ix;
+            } else if (ny == t) {
+                b += dy < 0 ? -1 : 1;
+                ny += iy;
+            } else {
+                c += dz < 0 ? -1 : 1;
+                nz += iz;
+            }
+        }
+        return false;
+    }
+
+    static boolean intersects(
+            AABB box, double x, double y, double z, double dx, double dy, double dz) {
+        double lo = 0, hi = 1;
+        for (int i = 0; i < 3; i++) {
+            double l = i == 0 ? box.minX : i == 1 ? box.minY : box.minZ;
+            double h = i == 0 ? box.maxX : i == 1 ? box.maxY : box.maxZ;
+            double s = i == 0 ? x : i == 1 ? y : z, d = i == 0 ? dx : i == 1 ? dy : dz;
+            if (d == 0) {
+                if (s < l || s > h) return false;
+                continue;
+            }
+            double a = (l - s) / d, b = (h - s) / d;
+            lo = Math.max(lo, Math.min(a, b));
+            hi = Math.min(hi, Math.max(a, b));
+            if (lo > hi) return false;
+        }
+        return true;
+    }
+
+    public boolean solidBox(double x, double y, double z, double half) {
+        for (int b = (int) Math.floor(y - half); b <= y + half; b++)
+            for (int d = (int) Math.floor(z - half); d <= z + half; d++)
+                for (int a = (int) Math.floor(x - half); a <= x + half; a++) {
+                    int id = get(a, b, d);
+                    if (id < 0 || plugin.shapes[id] != null) return false;
+                }
+        return true;
+    }
+}

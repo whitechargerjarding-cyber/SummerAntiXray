@@ -1,0 +1,28 @@
+--- a/Motion.java
++++ b/Motion.java
+@@ -58,9 +58,9 @@
+     static CompoundTag mask(CompoundTag source, Ores ores, String dimension, BlockPos pos) {
+         if (source == null) return null;
+         String name =
+-                source.getCompound("blockState")
+-                        .map(t -> t.getStringOr("Name", ""))
+-                        .orElse(source.getStringOr("blockState", ""));
++                source.contains("blockState", 10)
++                        ? source.getCompound("blockState").getString("Name")
++                        : source.getString("blockState");
+         if (!name.startsWith("minecraft:")) return source;
+         Block ore = ores.enabled.get(name.substring(10));
+         if (ore == null) return source;
+@@ -81,9 +81,9 @@
+     private static CompoundTag substitute(CompoundTag source, String cover) {
+         var copy = source.copy();
+         var state = copy.getCompound("blockState");
+-        if (state.isPresent()) {
+-            state.get().putString("Name", cover);
+-            state.get().remove("Properties");
++        if (copy.contains("blockState", 10)) {
++            state.putString("Name", cover);
++            state.remove("Properties");
+         } else copy.putString("blockState", cover);
+         SummerAntiXray.effects.increment();
+         return copy;

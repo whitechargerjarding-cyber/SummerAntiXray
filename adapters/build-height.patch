@@ -1,0 +1,11 @@
+--- a/Hosts.java
++++ b/Hosts.java
+@@ -205,7 +205,7 @@
+         int cx = p.getX() >> 4, cz = p.getZ() >> 4;
+         if (chunk.getPos().x != cx || chunk.getPos().z != cz)
+             throw new IllegalStateException("foreign host");
+-        int i = index(p, chunk.getMinY());
++        int i = index(p, chunk.getMinBuildHeight());
+         if ((i & ~INDEX) != 0) throw new IllegalStateException("height");
+         Move moved = null;
+         if (path == -2) {

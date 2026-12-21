@@ -1,0 +1,37 @@
+--- a/Motion.java
++++ b/Motion.java
+@@ -35,7 +35,8 @@
+         ArrayList<Object> copy = null;
+         for (int i = 0; i < list.size(); i++) {
+             var entry = list.get(i);
+-            if (TYPE.get(entry) != BlockEntityType.PISTON) continue;
++            if (TYPE.get(entry) != net.minecraft.world.level.block.entity.BlockEntityTypes.PISTON)
++                continue;
+             var tag = (CompoundTag) TAG.get(entry);
+             int xz = (int) XZ.get(entry) & 255;
+             var next =
+@@ -50,7 +51,12 @@
+             if (tag == next) continue;
+             if (copy == null) copy = new ArrayList<>(list);
+             copy.set(
+-                    i, COPY.newInstance(XZ.get(entry), Y.get(entry), BlockEntityType.PISTON, next));
++                    i,
++                    COPY.newInstance(
++                            XZ.get(entry),
++                            Y.get(entry),
++                            net.minecraft.world.level.block.entity.BlockEntityTypes.PISTON,
++                            next));
+         }
+         return copy == null ? list : copy;
+     }
+--- a/Projection.java
++++ b/Projection.java
+@@ -185,7 +185,7 @@
+                         p.getCount());
+             }
+         } else if (msg instanceof ClientboundBlockEntityDataPacket p
+-                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityType.PISTON) {
++                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityTypes.PISTON) {
+             var safe = Motion.mask(p.getTag(), owner.plugin.ores, owner.dimension, p.getPos());
+             if (safe != p.getTag())
+                 return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);

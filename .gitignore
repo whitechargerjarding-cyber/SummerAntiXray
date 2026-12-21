@@ -1,0 +1,9 @@
+build/
+out/
+*.jar
+*.class
+*.log
+__pycache__/
+.idea/
+*.sax-*
+.sax-id

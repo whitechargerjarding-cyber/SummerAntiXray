@@ -1,0 +1,8 @@
+# 修改后重启。下列选项只控制网络隐藏，私有生成独立随 Java Agent 启用。
+config-version: 2
+enabled: true
+# 默认全部世界。限定范围示例 worlds: ['minecraft:overworld', 'minecraft:the_nether']
+worlds: [all]
+# 默认全部 19 种矿石，含玩家放置的矿石。只保护部分时逐项列出普通和深层变种。
+# targets: [diamond_ore, deepslate_diamond_ore, ancient_debris]
+targets: [all]

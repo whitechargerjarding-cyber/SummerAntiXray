@@ -1,0 +1,24 @@
+name: SummerAntiXray
+version: 3.1.0
+main: town.summer.sax.SummerAntiXray
+description: 基于通视判断的矿石网络隐藏与可选新世界生成保护
+api-version: '26.3'
+folia-supported: true
+load: STARTUP
+commands:
+  sax:
+    description: 查看帮助和实际保护范围
+    usage: /sax [status|why|update]
+    permission: summerantixray.admin
+  saxstats:
+    description: 查看接入、缓存和延迟诊断
+    permission: summerantixray.stats
+permissions:
+  summerantixray.admin:
+    description: 查看 SummerAntiXray 状态和诊断
+    default: op
+    children:
+      summerantixray.stats: true
+  summerantixray.stats:
+    description: 仅查看详细诊断
+    default: op
