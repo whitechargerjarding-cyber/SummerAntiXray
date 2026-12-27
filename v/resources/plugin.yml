@@ -1,9 +1,9 @@
 name: SummerAntiXray
-version: 3.2.0-rc2
+version: 3.2.0-rc3
 author: 三明治
-main: town.summer.sax.SummerAntiXray
+main: town.summer.bootstrap.SummerPlugin
 description: 基于通视判断的矿石网络隐藏与可选新世界生成保护
-api-version: '26.3'
+api-version: '1.20.6'
 folia-supported: true
 load: STARTUP
 commands:

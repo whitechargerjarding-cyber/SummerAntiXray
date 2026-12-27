@@ -15,7 +15,7 @@ final class Diagnostics {
     static void point(SummerAntiXray plugin, CommandSender sender, String[] args) {
         boolean inspect = args[0].equalsIgnoreCase("inspect");
         if (inspect && args.length == 1 && sender instanceof Player player) {
-            player.getScheduler().run(plugin, task -> aim(plugin, player), null);
+            player.getScheduler().run(plugin.owner, task -> aim(plugin, player), null);
             return;
         }
 
@@ -33,7 +33,7 @@ final class Diagnostics {
             sender.sendMessage(usage);
             return;
         }
-        Player target = plugin.getServer().getPlayerExact(args[1]);
+        Player target = plugin.owner.getServer().getPlayerExact(args[1]);
         query(plugin, sender, target, x, y, z, inspect);
     }
 
@@ -74,11 +74,11 @@ final class Diagnostics {
             boolean current = plugin.sessions.get(id) == view && !view.closed
                     && dimension.equals(view.dimension);
             String result = current ? describe(view, x, y, z, inspect) : "连接或世界已发生变化，请重查。";
-            if (!plugin.isEnabled()) return;
+            if (!plugin.owner.isEnabled()) return;
             if (sender instanceof Player player) {
-                player.getScheduler().run(plugin, task -> player.sendMessage(prefix + result), null);
+                player.getScheduler().run(plugin.owner, task -> player.sendMessage(prefix + result), null);
             } else {
-                plugin.getLogger().info(prefix + result);
+                plugin.owner.getLogger().info(prefix + result);
             }
         });
         if (!(sender instanceof Player)) sender.sendMessage("诊断结果见服务端日志。");

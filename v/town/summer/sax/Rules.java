@@ -35,7 +35,7 @@ final class Rules {
     }
 
     void update(CommandSender sender, String[] args) {
-        if (sender != plugin.getServer().getConsoleSender()
+        if (sender != plugin.owner.getServer().getConsoleSender()
                 || !(sender instanceof ConsoleCommandSender)
                 || sender instanceof RemoteConsoleCommandSender) {
             sender.sendMessage("只能在本机服务端控制台操作。");
@@ -50,21 +50,21 @@ final class Rules {
             return;
         }
         String digest = args[1];
-        plugin.getServer()
+        plugin.owner.getServer()
                 .getAsyncScheduler()
                 .runNow(
-                        plugin,
+                        plugin.owner,
                         task -> {
                             try {
                                 Sight.Rule next = digest.equals("reset") ? builtin : load(digest);
-                                if (plugin.isEnabled()) {
+                                if (plugin.owner.isEnabled()) {
                                     activate(
                                             next, next == builtin ? "内置" : digest.substring(0, 12));
-                                    plugin.getLogger()
+                                    plugin.owner.getLogger()
                                             .info("SAX_UPDATE 已切换射线计算 " + label + "，重启恢复内置版本。");
                                 }
                             } catch (Exception | LinkageError problem) {
-                                plugin.getLogger()
+                                plugin.owner.getLogger()
                                         .warning(
                                                 "SAX_UPDATE 拒绝补丁，保留原计算模块。请核对 sight.jar、摘要与版本。"
                                                         + problem.getClass().getSimpleName());
@@ -83,11 +83,11 @@ final class Rules {
     synchronized void failed(Sight.Rule broken) {
         if (broken == builtin || active != broken) return;
         activate(builtin, "内置");
-        plugin.getLogger().warning("SAX_UPDATE 射线补丁执行异常，已恢复内置版本。");
+        plugin.owner.getLogger().warning("SAX_UPDATE 射线补丁执行异常，已恢复内置版本。");
     }
 
     private Sight.Rule load(String expected) throws Exception {
-        Path file = plugin.getDataFolder().toPath().resolve("sight.jar");
+        Path file = plugin.owner.getDataFolder().toPath().resolve("sight.jar");
         byte[] bytes;
         try (InputStream input = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
             bytes = input.readNBytes(65537);

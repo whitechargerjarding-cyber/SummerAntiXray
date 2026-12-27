@@ -1,5 +1,7 @@
 package town.summer.sax;
 
+import town.summer.bootstrap.SummerPlugin;
+
 import static town.summer.sax.Compatibility.dimensionId;
 import static town.summer.sax.ProjectionStats.*;
 
@@ -14,7 +16,6 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.phys.AABB;
 
 import org.bukkit.Bukkit;
@@ -37,15 +38,18 @@ import org.bukkit.plugin.java.JavaPlugin;
 
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
-import java.util.concurrent.locks.LockSupport;
 import java.util.logging.Level;
 
-public final class SummerAntiXray extends JavaPlugin implements Listener {
+public final class SummerAntiXray implements SummerPlugin.Network, Listener {
+    final JavaPlugin owner;
+
+    public SummerAntiXray(JavaPlugin owner) {
+        this.owner = owner;
+    }
+
     private static final net.kyori.adventure.key.Key HOOK =
             net.kyori.adventure.key.Key.key("summerantixray", "projection");
     private static final String HANDLER = "summer_ax";
@@ -53,7 +57,6 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
             List.of("NekoAntiXray", "RayTraceAntiXray", "Orebfuscator", "AntiXray");
 
     private Compatibility compatibility;
-    private boolean storageChecked;
     private boolean joint;
     private boolean network;
     private volatile boolean listening;
@@ -70,71 +73,28 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
     static final AABB[] PASS = new AABB[0];
     AABB[][] shapes;
 
-    private boolean generationReady() throws Exception {
-        // 启动参数可以覆盖世界目录，以核心实际打开的路径核对凭据。
-        var server = ((CraftServer) getServer()).getServer();
-        var dir = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-        try {
-            var kernel = Class.forName("sax.gen.Kernel", false, null);
-            if (!Files.isSameFile(dir, Path.of(System.getProperty("sax.world"))))
-                throw new IllegalStateException("实际世界目录与生成凭据不一致，请检查 level-name 和启动脚本。");
-            if (!getPluginMeta().getVersion().equals(kernel.getMethod("version").invoke(null)))
-                throw new IllegalStateException("生成组件未初始化或版本不匹配。请使用同一版本的插件与生成组件。");
-            return true;
-        } catch (ClassNotFoundException absent) {
-            if (Files.exists(dir.resolve(".sax-id"))
-                    || Files.exists(dir.resolve(".summer-world"))
-                    || Files.exists(dir.resolveSibling(dir.getFileName() + ".sax-key"))
-                    || Boolean.getBoolean("sax.hosts"))
-                throw new IllegalStateException("该世界已使用私有生成。请恢复原 Agent 启动参数和匹配的世界凭据。");
-            return false;
-        }
-    }
-
     @Override
-    public void onLoad() {
-        // Canvas 关服线程需要插件管理器的锁，必须在 enablePlugin 持锁之前检查凭据。
-        try {
-            compatibility = Compatibility.read(this);
-            joint = generationReady();
-            if (joint) compatibility.checkGeneration(getServer());
-            storageChecked = true;
-        } catch (Exception | LinkageError failure) {
-            getLogger().severe("无法安全确认世界生成状态，停止启动。" + failure.getMessage());
-            var server = ((CraftServer) getServer()).getServer();
-            if (!getServer().getWorlds().isEmpty()
-                    || compatibility == null
-                    || !compatibility.canCloseEarly()) {
-                getServer().shutdown();
-                return;
-            }
-            // 仅请求 shutdown 仍可能继续准备强加载区块。
-            server.close();
-            // Purpur 同步关闭。Canvas 另起线程，启动失败时必须阻止它继续进入 loadLevel。
-            while (!server.hasFullyShutdown && server.shutdownThread != Thread.currentThread()) {
-                var closing = server.shutdownThread;
-                if (closing != null && !closing.isAlive()) break;
-                LockSupport.parkNanos(10_000_000L);
-            }
-        }
+    public void onLoad(Properties profile, boolean joint) {
+        compatibility = Compatibility.read(profile);
+        this.joint = joint;
+        if (joint) compatibility.checkGeneration(owner.getServer());
     }
 
     @Override
     public void onEnable() {
         try {
-            if (!storageChecked) throw new IllegalStateException("未通过世界生成检查。");
-            compatibility.checkNetwork(getServer());
-            if (joint) Hosts.install(this);
+            compatibility.checkNetwork(owner.getServer());
+            if (joint) Hosts.install(owner);
             loadSettings();
             budget = new Budget();
             if (!network) {
-                getLogger().info("网络保护已按配置关闭。");
+                owner.getLogger().info("网络保护已按配置关闭。");
                 return;
             }
             for (String name : CONFLICTS) {
-                if (getServer().getPluginManager().getPlugin(name) != null) {
+                if (owner.getServer().getPluginManager().getPlugin(name) != null) {
                     conflict = name;
-                    getLogger().severe("检测到 " + name + "，本插件网络保护未接入。请移除重叠的反矿透插件后重启。");
+                    owner.getLogger().severe("检测到 " + name + "，本插件网络保护未接入。请移除重叠的反矿透插件后重启。");
                     return;
                 }
             }
@@ -142,26 +102,26 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
         } catch (Exception | LinkageError failure) {
             Throwable cause = failure;
             while (cause.getCause() != null && cause != cause.getCause()) cause = cause.getCause();
-            getLogger().severe("启动失败，网络保护未启用。"
+            owner.getLogger().severe("启动失败，网络保护未启用。"
                     + cause.getClass().getSimpleName() + " " + cause.getMessage());
-            if (joint || !storageChecked) {
-                getLogger().severe("联合保护启动失败，正在停止服务器。请检查核心、启动设置和备份。");
-                ((CraftServer) getServer()).getServer().close();
+            if (joint) {
+                owner.getLogger().severe("联合保护启动失败，正在停止服务器。请检查核心、启动设置和备份。");
+                ((CraftServer) owner.getServer()).getServer().close();
             }
-            getServer().getPluginManager().disablePlugin(this);
+            owner.getServer().getPluginManager().disablePlugin(owner);
         }
     }
 
     private void loadSettings() throws IOException, InvalidConfigurationException {
-        saveDefaultConfig();
+        owner.saveDefaultConfig();
         var config = new YamlConfiguration();
-        config.load(new File(getDataFolder(), "config.yml"));
+        config.load(new File(owner.getDataFolder(), "config.yml"));
         if (config.contains("enabled") && !config.isBoolean("enabled")) {
             throw new IllegalArgumentException("enabled 必须为 true 或 false");
         }
         network = config.getBoolean("enabled", true);
         if (config.contains("worlds")) worlds = readWorlds(config);
-        ores = new Ores(this);
+        ores = new Ores(owner);
     }
 
     private static Set<String> readWorlds(YamlConfiguration config) {
@@ -188,8 +148,8 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
         ChannelInitializeListenerHolder.addListener(HOOK,
                 channel -> channel.pipeline().addBefore("packet_handler", HANDLER, new View(this)));
         listening = true;
-        getServer().getPluginManager().registerEvents(this, this);
-        getLogger().info("网络拦截器已注册，等待玩家接入。" + ores.description);
+        owner.getServer().getPluginManager().registerEvents(this, owner);
+        owner.getLogger().info("网络拦截器已注册，等待玩家接入。" + ores.description);
     }
 
     // PASS 可直接穿过，非空包围盒需要精测。其余状态用 null 表示整格遮挡。
@@ -224,7 +184,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
         if (!selected(id) || !listening) return;
         if (level.paperConfig().anticheat.antiXray.enabled) {
             paperWorlds.add(id);
-            getLogger().warning(id + " 已开启 Paper Anti-Xray，跳过本插件的网络隐藏。请关闭该世界的"
+            owner.getLogger().warning(id + " 已开启 Paper Anti-Xray，跳过本插件的网络隐藏。请关闭该世界的"
                     + " anticheat.anti-xray.enabled 后重启。");
         } else {
             paperWorlds.remove(id);
@@ -259,7 +219,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
         // 重生可以复用连接，但实体调度器可能已更换。只让最新的任务更新眼位。
         Object token = new Object();
         view.ticker = token;
-        player.getScheduler().runAtFixedRate(this, task -> {
+        player.getScheduler().runAtFixedRate(owner, task -> {
             if (view.closed || view.ticker != token) {
                 task.cancel();
                 return;
@@ -272,7 +232,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
             } catch (RuntimeException | LinkageError failure) {
                 errors.increment();
                 task.cancel();
-                getLogger().log(Level.SEVERE, "可见性任务异常，已中止对应连接", failure);
+                owner.getLogger().log(Level.SEVERE, "可见性任务异常，已中止对应连接", failure);
                 channel.close();
             }
         }, null, 1, 1);
@@ -415,7 +375,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
         sendCoreStatus(sender, detail);
         var active = new ArrayList<String>();
         var skippedByPaper = new ArrayList<String>();
-        for (var world : getServer().getWorlds()) {
+        for (var world : owner.getServer().getWorlds()) {
             var level = ((CraftWorld) world).getHandle();
             String id = dimensionId(level.dimension());
             boolean protectedWorld = protects(id);
@@ -436,7 +396,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
             live++;
             if (view.protecting) covered++;
         }
-        int players = getServer().getOnlinePlayers().size();
+        int players = owner.getServer().getOnlinePlayers().size();
         if (detail) {
             sender.sendMessage("SAX_VIEW attached=" + live + "/" + players
                     + " masks=" + projected + " restores=" + restored + " errors=" + errors
@@ -467,7 +427,7 @@ public final class SummerAntiXray extends JavaPlugin implements Listener {
             sender.sendMessage("SAX_CORE " + core + " MC=" + info.minecraftVersionId()
                     + (known ? " SUPPORTED" : " UNVERIFIED"));
         } else {
-            sender.sendMessage("SummerAntiXray " + getPluginMeta().getVersion()
+            sender.sendMessage("SummerAntiXray " + owner.getPluginMeta().getVersion()
                     + " · 射线=" + rules.label() + " · " + core + " · MC " + info.minecraftVersionId());
         }
         if (!known) sender.sendMessage("此构建未独立验收，请先在副本上检查接入、首包与动态恢复。");

@@ -5,6 +5,8 @@ import static net.minecraft.world.level.block.Blocks.*;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.level.block.*;
 
+import org.bukkit.plugin.java.JavaPlugin;
+
 import java.util.*;
 
 /** Finite block allowlist. Block-state IDs are resolved once for this server build. */
@@ -37,7 +39,7 @@ final class Ores {
     final Map<String, Block> enabled = new LinkedHashMap<>();
     final String description;
 
-    Ores(SummerAntiXray plugin) {
+    Ores(JavaPlugin plugin) {
         var config = plugin.getConfig();
         if (!config.isList("targets"))
             throw new IllegalArgumentException("targets 需要使用列表，例如 [all]");

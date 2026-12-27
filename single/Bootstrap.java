@@ -14,6 +14,7 @@ import java.util.HexFormat;
 /** Agent entry only. Never expose Bukkit or ASM to the bootstrap loader. */
 public final class Bootstrap {
     public static void premain(String mode, Instrumentation inst) throws Exception {
+        if (Runtime.version().feature() < 25) throw new IllegalStateException("Private generation requires Java 25 and a compatible 26.3 server.");
         if (mode == null || mode.isBlank()) throw new IllegalArgumentException("Use =portable");
         Path jar = Path.of(Bootstrap.class.getProtectionDomain().getCodeSource().getLocation().toURI());
         try (var source = new JarFile(jar.toFile())) {

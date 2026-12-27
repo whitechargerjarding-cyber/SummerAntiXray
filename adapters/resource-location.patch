@@ -8,4 +8,4 @@
 +        return key.location().toString();
      }
  
-     static Compatibility read(SummerAntiXray plugin) throws IOException {
+     static Compatibility read(Properties p) {

@@ -180,7 +180,7 @@ final class View extends ChannelOutboundHandlerAdapter {
         } catch (Throwable e) {
             errors.increment();
             promise.tryFailure(e);
-            plugin.getLogger()
+            plugin.owner.getLogger()
                     .log(java.util.logging.Level.SEVERE, "SAX projection failed，已断开异常连接", e);
             c.close();
         }

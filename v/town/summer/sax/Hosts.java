@@ -18,6 +18,7 @@ import org.bukkit.event.*;
 import org.bukkit.event.block.*;
 import org.bukkit.event.world.*;
 import org.bukkit.persistence.*;
+import org.bukkit.plugin.java.JavaPlugin;
 
 import java.lang.invoke.*;
 import java.util.*;
@@ -52,7 +53,13 @@ final class Hosts implements Listener {
                 && (a[j + 1] & 65535) != 0;
     }
 
-    static void install(SummerAntiXray plugin) throws Exception {
+    private final JavaPlugin plugin;
+
+    private Hosts(JavaPlugin plugin) {
+        this.plugin = plugin;
+    }
+
+    static void install(JavaPlugin plugin) throws Exception {
         MethodHandle writer =
                 MethodHandles.lookup()
                         .findStatic(
@@ -109,7 +116,7 @@ final class Hosts implements Listener {
                     .getMethod("bindBackground", MethodHandle.class)
                     .invoke(null, handler);
         }
-        plugin.getServer().getPluginManager().registerEvents(new Hosts(), plugin);
+        plugin.getServer().getPluginManager().registerEvents(new Hosts(plugin), plugin);
         plugin.getLogger().info("私有生成记录已接入。");
     }
 
@@ -262,7 +269,6 @@ final class Hosts implements Listener {
             BlockPos dest = p.offset(direction.getModX(), direction.getModY(), direction.getModZ());
             Move move = new Move(a[j], a[j + 1]);
             moves.put(dest, move);
-            var plugin = SummerAntiXray.getPlugin(SummerAntiXray.class);
             plugin.getServer()
                     .getGlobalRegionScheduler()
                     .runDelayed(plugin, t -> moves.remove(dest, move), 20);

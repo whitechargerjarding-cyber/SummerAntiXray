@@ -2,27 +2,26 @@
 
 给 Paper 系服务端用的反矿透插件。矿石被挡住时，客户端收到的是周围常见的石材。挖开墙能看见矿，绕到墙后又会隐藏。没有假矿，也不需要玩家装 Mod。
 
-[试用 3.2.0-rc2](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/tag/v3.2.0-rc2) · [稳定版 3.1.0](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/tag/v3.1.0) · [默认配置](v/resources/config.yml) · [新世界生成保护](GENERATION.md)
+[下载 SummerAntiXray.jar（3.2.0-rc3）](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/download/v3.2.0-rc3/SummerAntiXray.jar) · [稳定版 3.1.0](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/tag/v3.1.0) · [默认配置](v/resources/config.yml)
 
 ## 安装
 
-下表是 **3.1.0 稳定版**。按**服务端**的 Minecraft 版本选包。使用 ViaVersion 时也一样。
+从 3.2.0-rc3 开始，下表里的版本共用一个 JAR。插件按服务端协议自动选择适配，使用 ViaVersion 也不用另选客户端版本。
 
-| 服务端 | Java | 下载 |
-| --- | --- | --- |
-| 26.3 | 25 | [SummerAntiXray.jar](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/download/v3.1.0/SummerAntiXray.jar) |
-| 26.2、26.1.2、26.1.1 | 25 | [多版本压缩包](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/download/v3.1.0/SummerAntiXray-3.1.0-legacy.zip) |
-| 1.21.3 至 1.21.11、1.21.1、1.21、1.20.6 | 21 | 同上 |
+| 服务端 Minecraft 版本 | Java |
+| --- | --- |
+| 1.20.6、1.21、1.21.1、1.21.3 至 1.21.11 | 21 |
+| 26.1.1、26.1.2、26.2、26.3 | 25 |
 
-1. 停服备份，把对应版本的 `SummerAntiXray.jar` 放进 `plugins`。压缩包里只取一个版本。无需 PacketEvents 或 ProtocolLib。
+1. 停服备份，把 `SummerAntiXray.jar` 放进 `plugins`。升级时移走旧版，只留一个。无需 PacketEvents 或 ProtocolLib。
 2. 关闭目标世界的 Paper Anti-Xray，移走其他反矿透插件，正常启动。
 3. 有玩家进服后，执行 `/sax status` 看实际接入人数、世界和矿种。修改配置后重启。
 
 默认保护所有世界的 19 种矿石，包括玩家放置的矿石和亮起的红石矿。普通安装可以用于已有地图，不改存档和矿物生成。
 
-## 3.2.0-rc2 预发布
+新图如果还想改变钻石和远古残骸的分布，请看[私有生成](GENERATION.md)。这项功能只适用于 26.3 的指定核心，需要额外的启动参数。已有联合世界请保留原来的整套组件和凭据。
 
-[下载 26.3 候选版](https://github.com/whitechargerjarding-cyber/SummerAntiXray/releases/download/v3.2.0-rc2/SummerAntiXray.jar)。网络模式沿用上面的安装步骤。升级前停服备份原 JAR 和插件配置，回退时一并还原。已经使用私有生成的世界请继续使用原组件。
+## 可选保护
 
 可选隐藏粗铁块、粗铜块。将配置里的目标改为 `targets: [all, raw_iron_block, raw_copper_block]` 并重启。可以只选其中一种，玩家放置的同类方块也会受影响。默认范围不变。
 
@@ -45,12 +44,12 @@
 
 ## 构建
 
-准备 Python 3.10+、Git 和 JDK 25。用目标核心在独立目录启动一次并正常关服，保留生成的 `versions` 和 `libraries`。下面以 Purpur 26.3 为例。
+需要 Python 3.10+、Git 和 JDK 25。将初始化过的服务端按版本放在 `servers` 下，例如 `servers/1.20.6/versions` 和 `servers/1.20.6/libraries`。旧版用 [build.py](build.py) 中列出的 Paper，26.3 用 Purpur 2655。
 
 ```sh
-python -X utf8 build.py ./server 26.3
-python -X utf8 tests/check_layout.py ./server out/26.3/SummerAntiXray.jar
+python -X utf8 build.py ./servers
+python -X utf8 tests/check_layout.py ./servers/26.3 out/SummerAntiXray.jar
 python -X utf8 tests/check_geometry.py
 ```
 
-产物在 `out/<版本>/`，已有目录不会被覆盖。26.3 构建还用到核心依赖中的 ASM 和 ASM Tree 9.9.1，见 [NOTICE](NOTICE.txt)。旧版使用相应的 Paper 服务端目录和版本号，只构建网络插件。
+产物为 `out/SummerAntiXray.jar`，已有文件不会被覆盖。生成组件使用核心依赖中的 ASM 和 ASM Tree 9.9.1，见 [NOTICE](NOTICE.txt)。

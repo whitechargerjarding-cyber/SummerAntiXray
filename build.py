@@ -1,6 +1,6 @@
 """Build against a local, initialized Paper-family server directory."""
 import argparse
-import sys
+import io
 import json
 import os
 from pathlib import Path
@@ -61,19 +61,6 @@ def adapt(work, version):
         subprocess.run(["git", "apply", "--no-index", "--whitespace=error", str(patch)],
                        cwd=source, env=env, check=True)
 
-    manifest = work / "v/resources/plugin.yml"
-    fields = {
-        "api-version": f"'{version}'",
-        "description": f"基于通视判断的矿石网络隐藏（{version} 网络版）",
-    }
-    lines = manifest.read_text(encoding="utf8").splitlines()
-    for i, line in enumerate(lines):
-        key = line.partition(":")[0]
-        if key in fields:
-            lines[i] = f"{key}: {fields.pop(key)}"
-    if fields:
-        raise ValueError(f"Missing plugin.yml fields: {list(fields)}")
-    manifest.write_text("\n".join(lines) + "\n", encoding="utf8")
 
 def compile_java(work, module, jars, release):
     classes = work / "classes" / module
@@ -88,18 +75,10 @@ def compile_java(work, module, jars, release):
     return classes
 
 
-def package(work, output, jars, release, joint):
-    classes = compile_java(work, "v", jars, release)
-    with zipfile.ZipFile(output / "SummerAntiXray.jar", "w", zipfile.ZIP_DEFLATED) as jar:
-        for folder in (classes, work / "v/resources"):
-            for file in sorted(folder.rglob("*")):
-                if file.is_file():
-                    jar.write(file, file.relative_to(folder))
-    if not joint:
-        return
-
+def generation(work, jars):
     shutil.copytree(here / "g", work / "g")
-    classes = compile_java(work, "g", jars, release)
+    classes = compile_java(work, "g", jars, 25)
+    output = work
     with (zipfile.ZipFile(output / "SaxGen.jar", "w", zipfile.ZIP_DEFLATED) as agent,
           zipfile.ZipFile(output / "SaxKernel.jar", "w") as kernel):
         agent.writestr("META-INF/MANIFEST.MF",
@@ -116,39 +95,78 @@ def package(work, output, jars, release, joint):
                         agent.writestr(item, src.read(item))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("server", type=Path)
-    parser.add_argument("version", choices=["26.3", *PROFILES])
-    args = parser.parse_args()
-    version = args.version
-    server, = (args.server / "versions" / version).glob("*.jar")
+def dependencies(root, version):
+    server, = (root / "versions" / version).glob("*.jar")
     with zipfile.ZipFile(server) as jar:
-        protocol = json.loads(jar.read("version.json"))["protocol_version"]
-    joint = version == "26.3"
-    tested = "Purpur-2655,Canvas-1014,Paper-249,Folia-6" if joint else "Paper-" + str(PAPER[version])
-    output = here / "out" / version
-    if output.exists():
-        parser.error(f"Output already exists: {output}")
+        info = json.loads(jar.read("version.json"))
+    if info["id"] != version:
+        raise ValueError(f"{server}: expected {version}, found {info['id']}")
+    return info["protocol_version"], [server, *sorted(root.glob("libraries/**/*.jar"))]
+
+
+def networks(work, servers, entry):
+    profiles = {}
+    for version in [*PAPER, "26.3"]:
+        protocol, jars = dependencies(servers[version], version)
+        print(f"{version} / {protocol}", flush=True)
+        stage = work / version
+        shutil.copytree(here / "v", stage / "v")
+        joint = version == "26.3"
+        if not joint:
+            adapt(stage, version)
+        classes = compile_java(stage, "v", [entry, *jars], 21 if version.startswith("1.") else 25)
+        files = {p.relative_to(classes).as_posix(): p.read_bytes()
+                 for p in sorted(classes.rglob("*.class"))}
+        # Only merge patch releases when their compiled adapters actually match.
+        tested = "Purpur-2655,Canvas-1014,Paper-249,Folia-6" if joint else f"Paper-{PAPER[version]}"
+        previous, gen, builds = profiles.setdefault(protocol, (files, joint, []))
+        if previous != files or gen != joint:
+            raise ValueError(f"Incompatible adapters for protocol {protocol}: {version}")
+        builds.extend(f"{version}/{core}" for core in tested.split(","))
+
+    for protocol, (files, joint, builds) in sorted(profiles.items()):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as jar:
+            jar.writestr("sax-build.properties",
+                         f"protocol={protocol}\ngeneration={str(joint).lower()}\ntested={','.join(builds)}\n")
+            for name, data in files.items():
+                jar.writestr(name, data)
+        yield f"network/{protocol}.jar", buf.getvalue()
+
+
+def universal(servers, output):
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        shutil.copytree(here / "v", work / "v")
-        if not joint:
-            adapt(work, version)
-        (work / "v/resources/sax-build.properties").write_text(
-            f"protocol={protocol}\ngeneration={str(joint).lower()}\ntested={tested}\n",
-            encoding="ascii")
-        artifacts = work / "artifacts"
-        artifacts.mkdir()
-        package(work, artifacts, [server, *args.server.glob("libraries/**/*.jar")],
-                21 if version.startswith("1.") else 25, joint)
-        if joint:
-            bundle = work / "bundle"
-            subprocess.run([sys.executable, here / "single/bundle.py", artifacts, bundle], check=True)
-            artifacts = bundle
-        shutil.copytree(artifacts, output)
+        for folder in ("entry", "single"):
+            shutil.copytree(here / folder, work / folder)
+        _, oldest = dependencies(servers["1.20.6"], "1.20.6")
+        entry = compile_java(work, "entry", oldest, 21)
+        agent = compile_java(work, "single", [], 21)
+        _, newest = dependencies(servers["26.3"], "26.3")
+        generation(work, newest)
+        artifact = work / "SummerAntiXray.jar"
+        with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as jar:
+            jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n"
+                         "paperweight-mappings-namespace: mojang\r\n"
+                         "Premain-Class: sax.bundle.Bootstrap\r\n\r\n")
+            jar.write(here / "NOTICE.txt", "NOTICE.txt")
+            for folder in (entry, agent, here / "v/resources"):
+                for file in sorted(folder.rglob("*")):
+                    if file.is_file():
+                        jar.write(file, file.relative_to(folder))
+            for name, data in networks(work, servers, entry):
+                jar.writestr(name, data, compress_type=zipfile.ZIP_STORED)
+            for name in ("SaxGen.jar", "SaxKernel.jar"):
+                jar.write(work / name, "components/" + name)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with artifact.open("rb") as src, output.open("xb") as dest:
+            shutil.copyfileobj(src, dest)
         print(output)
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("servers", type=Path, help="parent of one initialized server per version")
+    args = parser.parse_args()
+    universal({v: args.servers.resolve() / v for v in [*PAPER, "26.3"]},
+              here / "out/SummerAntiXray.jar")
