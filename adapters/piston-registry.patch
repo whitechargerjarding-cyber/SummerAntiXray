@@ -26,12 +26,12 @@
      }
 --- a/Projection.java
 +++ b/Projection.java
-@@ -185,7 +185,7 @@
-                         p.getCount());
-             }
-         } else if (msg instanceof ClientboundBlockEntityDataPacket p
+@@ -70,7 +70,7 @@
+                 && p.getParticle() instanceof BlockParticleOption block) {
+             return particles(owner, p, block);
+         } else if (packet instanceof ClientboundBlockEntityDataPacket p
 -                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityType.PISTON) {
 +                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityTypes.PISTON) {
              var safe = Motion.mask(p.getTag(), owner.plugin.ores, owner.dimension, p.getPos());
-             if (safe != p.getTag())
-                 return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
+             if (safe != p.getTag()) return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
+         }

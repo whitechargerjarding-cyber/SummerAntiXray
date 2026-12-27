@@ -1,14 +1,14 @@
 # 新世界的矿物生成保护
 
-只建议在 Minecraft 26.3、Java 25 的 Purpur 2655 或 Canvas 1014 新地图上使用。本次凭据恢复在 Purpur 上复测。
+只建议在 Minecraft 26.3、Java 25 的 Purpur 2655 或 Canvas 1014 新地图上使用。以下为 3.2.0-rc2 新图试用步骤。已有联合世界不要混用两个 Agent 或直接迁移。
 
 该模式为四条钻石、两条远古残骸生成路径提供私有随机源。天然青金石保留原来的生成方式。不会隐藏世界种子，也不会让所有资源都无法预测。
 
-下载 `SummerAntiXray-3.1.0-joint.zip`，解压后将 `plugins/SummerAntiXray.jar` 放进服务端的 `plugins`。把 SaxGen.jar 和 SaxKernel.jar 并排放到服务器根目录，不能放进 plugins。
-使用该目录作为工作目录。事先准备 server.properties，level-name 采用未使用的名字，仅限 1 至 64 个英文字母、数字、连字符和下划线。保持默认世界根目录，不用其他参数覆盖世界路径。原脚本只在 -jar 前加一项。
+将 26.3 候选版的 `SummerAntiXray.jar` 放进 `plugins`，启动参数引用同一个文件。
+使用服务器根目录作为工作目录。事先准备 server.properties，level-name 采用未使用的名字，仅限 1 至 64 个英文字母、数字、连字符和下划线。保持默认世界根目录，不用其他参数覆盖世界路径。原脚本只在 -jar 前加一项。
 
 ```sh
-java -javaagent:SaxGen.jar=portable -jar server.jar nogui
+java -javaagent:plugins/SummerAntiXray.jar=portable -jar server.jar nogui
 ```
 
 将 server.jar 换成实际核心文件名，原有 JVM 参数保留。首次用交互式终端两次输入至少 16 个字符的强口令，以后每次输入原口令。不要把口令写入启动脚本。只为新世界启用，拒绝接管已有地图。

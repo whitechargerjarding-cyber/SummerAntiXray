@@ -78,7 +78,7 @@
 -            data.set(TAG, PersistentDataType.INTEGER_ARRAY, next);
 -            if (chunk instanceof LevelChunk full)
 -                live.put(
--                        new Key(full.getLevel().dimension().identifier().toString(), cx, cz), next);
+-                        new Key(Compatibility.dimensionId(full.getLevel().dimension()), cx, cz), next);
 -            return true;
 -        }
 -    }
@@ -141,7 +141,18 @@
      }
 --- a/Projection.java
 +++ b/Projection.java
-@@ -21,16 +21,15 @@
+@@ -14,27 +14,22 @@
+ import net.minecraft.network.protocol.game.*;
+ import net.minecraft.world.level.block.Block;
+ 
+-import java.lang.reflect.Constructor;
+ import java.lang.reflect.Field;
+ import java.util.ArrayList;
+ import java.util.List;
+-import java.util.Map;
+ 
+ /** 只在连接自己的 Netty 事件循环内按发送顺序处理，原包可能被多个玩家共享。 */
+ final class Projection {
      private static final Class<ClientboundLevelChunkPacketData> DATA =
              ClientboundLevelChunkPacketData.class;
      private static final Field RAW, ENTITIES;
@@ -152,123 +163,79 @@
              RAW = DATA.getDeclaredField("buffer");
              ENTITIES = DATA.getDeclaredField("blockEntitiesData");
 -            COPY = DATA.getDeclaredConstructor(Map.class, byte[].class, List.class);
-+
              RAW.setAccessible(true);
              ENTITIES.setAccessible(true);
 -            COPY.setAccessible(true);
-+
          } catch (ReflectiveOperationException e) {
              throw new ExceptionInInitializerError(e);
          }
-@@ -52,13 +51,13 @@
-         if (msg instanceof ClientboundLevelChunkWithLightPacket p) {
-             if (owner.dimension.isEmpty()) throw new IllegalStateException("chunk before login");
-             long start = System.nanoTime();
--            var data = p.chunkData();
-+            var data = p.getChunkData();
-             byte[] raw = (byte[]) RAW.get(data);
--            var k = new Key(owner.dimension, p.x(), p.z());
-+            var k = new Key(owner.dimension, p.getX(), p.getZ());
-             var ref = owner.plugin.acquire(k, raw, owner.low, owner.sectionCount);
-             var next = new Tracked(k, ref);
--            var old = owner.columns.put(key(p.x(), p.z()), next);
--            owner.adjacent(p.x(), p.z());
-+            var old = owner.columns.put(key(p.getX(), p.getZ()), next);
-+            owner.adjacent(p.getX(), p.getZ());
-             byte[] payload = ref.column.masked;
-             if (old != null) {
-                 owner.active.remove(old);
-@@ -74,9 +73,9 @@
-                         if (id < 0
-                                 || owner.mask[id] == 0
-                                 || !owner.plugin.ores.same(old.get(i), id)) continue;
--                        int x = p.x() * 16 + (i & 15),
-+                        int x = p.getX() * 16 + (i & 15),
-                                 y = ref.column.minimum + (i >> 8),
--                                z = p.z() * 16 + ((i >> 4) & 15);
-+                                z = p.getZ() * 16 + ((i >> 4) & 15);
-                         if (!proof.sealed(x, y, z) && proof.visible(x, y, z)) known.add(i);
-                     }
-                     stateReads.add(proof.reads);
-@@ -91,7 +90,7 @@
-             }
-             // Missing columns block rays, so a first arrival wakes the sweep
-             // without invalidating a successful trace through known columns.
--            long arrived = key(p.x(), p.z());
-+            long arrived = key(p.getX(), p.getZ());
-             if (distance(arrived, owner.eyeColumn) <= 1) owner.prioritize(arrived);
-             if (old == null) owner.arrivals++;
-             else {
-@@ -101,10 +100,23 @@
-             var entities = (List<?>) ENTITIES.get(data);
-             var safe = Motion.entities(entities, owner.plugin.ores, k);
-             if (ref.column.raw != payload || safe != entities) {
--                var replacement = COPY.newInstance(data.getHeightmaps(), payload, safe);
--                msg =
--                        new ClientboundLevelChunkWithLightPacket(
--                                p.x(), p.z(), replacement, p.lightData());
-+                // Older packet has no safe data constructor. Decode a private copy;
-+                // never mutate the server packet, shared buffer or cached entities.
-+                var buf =
-+                        new net.minecraft.network.RegistryFriendlyByteBuf(
-+                                io.netty.buffer.Unpooled.buffer(raw.length + 256),
-+                                net.minecraft.server.MinecraftServer.getServer().registryAccess());
-+                try {
-+                    var codec = ClientboundLevelChunkWithLightPacket.STREAM_CODEC;
-+                    codec.encode(buf, p);
-+                    var detached = codec.decode(buf);
-+                    RAW.set(detached.getChunkData(), payload);
-+                    ENTITIES.set(detached.getChunkData(), safe);
-+                    detached.setReady(true);
-+                    msg = detached;
-+                } finally {
-+                    buf.release();
-+                }
-                 projected.increment();
-             }
-             long ns = System.nanoTime() - start;
-@@ -151,9 +163,9 @@
-                 return new ClientboundLevelEventPacket(2001, p.getPos(), cover, p.isGlobalEvent());
-             }
-         } else if (msg instanceof ClientboundLevelParticlesPacket p
--                && p.particle() instanceof net.minecraft.core.particles.BlockParticleOption b) {
-+                && p.getParticle() instanceof net.minecraft.core.particles.BlockParticleOption b) {
-             int id = Block.getId(b.getState());
--            int cover = effectCover(owner, BlockPos.containing(p.x(), p.y(), p.z()), id);
-+            int cover = effectCover(owner, BlockPos.containing(p.getX(), p.getY(), p.getZ()), id);
-             if (cover != 0) {
-                 effects.increment();
-                 var particle =
-@@ -161,22 +173,19 @@
-                                 b.getType(), Block.stateById(cover));
-                 return new ClientboundLevelParticlesPacket(
-                         particle,
--                        p.overrideLimiter(),
-+                        p.isOverrideLimiter(),
-                         p.alwaysShow(),
--                        p.x(),
--                        p.y(),
--                        p.z(),
--                        p.xDist(),
--                        p.yDist(),
--                        p.zDist(),
--                        p.xMaxSpeed(),
--                        p.yMaxSpeed(),
--                        p.zMaxSpeed(),
--                        p.count(),
--                        p.randomizationType());
-+                        p.getX(),
-+                        p.getY(),
-+                        p.getZ(),
-+                        p.getXDist(),
-+                        p.getYDist(),
-+                        p.getZDist(),
-+                        p.getMaxSpeed(),
-+                        p.getCount());
-             }
-         } else if (msg instanceof ClientboundBlockEntityDataPacket p
+@@ -72,10 +67,10 @@
+             effects.increment();
+             return new ClientboundLevelEventPacket(2001, p.getPos(), cover, p.isGlobalEvent());
+         } else if (packet instanceof ClientboundLevelParticlesPacket p
+-                && p.particle() instanceof BlockParticleOption block) {
++                && p.getParticle() instanceof BlockParticleOption block) {
+             return particles(owner, p, block);
+         } else if (packet instanceof ClientboundBlockEntityDataPacket p
 -                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityTypes.PISTON) {
 +                && p.getType() == net.minecraft.world.level.block.entity.BlockEntityType.PISTON) {
              var safe = Motion.mask(p.getTag(), owner.plugin.ores, owner.dimension, p.getPos());
-             if (safe != p.getTag())
-                 return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
+             if (safe != p.getTag()) return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
+         }
+@@ -106,10 +101,10 @@
+             View owner, ClientboundLevelChunkWithLightPacket packet) throws Exception {
+         if (owner.dimension.isEmpty()) throw new IllegalStateException("chunk before login");
+         long start = System.nanoTime();
+-        int x = packet.x(), z = packet.z();
++        int x = packet.getX(), z = packet.getZ();
+         long position = key(x, z);
+         var worldKey = new Key(owner.dimension, x, z);
+-        var data = packet.chunkData();
++        var data = packet.getChunkData();
+         byte[] raw = (byte[]) RAW.get(data);
+         var shared = owner.plugin.acquire(worldKey, raw, owner.low, owner.sectionCount);
+         var next = new Tracked(worldKey, shared);
+@@ -173,8 +168,22 @@
+     private static ClientboundLevelChunkWithLightPacket copyChunk(
+             ClientboundLevelChunkWithLightPacket packet, byte[] payload, List<?> entities)
+             throws ReflectiveOperationException {
+-        var data = COPY.newInstance(packet.chunkData().getHeightmaps(), payload, entities);
+-        return new ClientboundLevelChunkWithLightPacket(packet.x(), packet.z(), data, packet.lightData());
++        // 老核心没有可用的区块数据构造器。仅在独立副本上修改，避免污染其他连接。
++        int size = ((byte[]) RAW.get(packet.getChunkData())).length;
++        var buffer = new net.minecraft.network.RegistryFriendlyByteBuf(
++                io.netty.buffer.Unpooled.buffer(size + 256),
++                net.minecraft.server.MinecraftServer.getServer().registryAccess());
++        try {
++            var codec = ClientboundLevelChunkWithLightPacket.STREAM_CODEC;
++            codec.encode(buffer, packet);
++            var detached = codec.decode(buffer);
++            RAW.set(detached.getChunkData(), payload);
++            ENTITIES.set(detached.getChunkData(), entities);
++            detached.setReady(true);
++            return detached;
++        } finally {
++            buffer.release();
++        }
+     }
+ 
+     @SuppressWarnings("unchecked")
+@@ -201,14 +210,14 @@
+     private static ClientboundLevelParticlesPacket particles(
+             View owner, ClientboundLevelParticlesPacket p, BlockParticleOption block) {
+         int id = Block.getId(block.getState());
+-        int cover = effectCover(owner, BlockPos.containing(p.x(), p.y(), p.z()), id);
++        int cover = effectCover(owner, BlockPos.containing(p.getX(), p.getY(), p.getZ()), id);
+         if (cover == 0) return p;
+         effects.increment();
+         var particle = new BlockParticleOption(block.getType(), Block.stateById(cover));
+         return new ClientboundLevelParticlesPacket(
+-                particle, p.overrideLimiter(), p.alwaysShow(),
+-                p.x(), p.y(), p.z(), p.xDist(), p.yDist(), p.zDist(),
+-                p.xMaxSpeed(), p.yMaxSpeed(), p.zMaxSpeed(), p.count(), p.randomizationType());
++                particle, p.isOverrideLimiter(), p.alwaysShow(),
++                p.getX(), p.getY(), p.getZ(), p.getXDist(), p.getYDist(), p.getZDist(),
++                p.getMaxSpeed(), p.getCount());
+     }
+ 
+     private static int effectCover(View owner, BlockPos p, int id) {

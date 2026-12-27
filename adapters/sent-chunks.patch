@@ -1,21 +1,21 @@
 --- a/SummerAntiXray.java
 +++ b/SummerAntiXray.java
-@@ -350,14 +350,12 @@
-                                             level.dimension().location().toString())) {
-                                 long prior = v.gap;
-                                 v.gap = Long.MIN_VALUE;
--                                var loader = handle.moonrise$getChunkLoader();
--                                if (loader != null
--                                        && loader.getSentChunksRaw().size() > v.columns.size()) {
-+                                var loader = player.getSentChunkKeys();
-+                                if (loader != null && loader.size() > v.columns.size()) {
-                                     int cx = eye.getBlockX() >> 4, cz = eye.getBlockZ() >> 4;
-                                     int best = Integer.MAX_VALUE, bx = 0, bz = 0;
--                                    for (var it = loader.getSentChunksRaw().iterator();
--                                            it.hasNext(); ) {
--                                        long k = it.nextLong();
-+                                    for (var it = loader.iterator(); it.hasNext(); ) {
-+                                        long k = it.next();
-                                         int x = (int) k, z = (int) (k >> 32);
-                                         int d = (cx - x) * (cx - x) + (cz - z) * (cz - z);
-                                         if (d >= best
+@@ -288,15 +288,14 @@
+         // 核心的已发送列表仅在本次玩家回调中使用，不能跨线程保留。
+         long previous = view.gap;
+         view.gap = Long.MIN_VALUE;
+-        var loader = handle.moonrise$getChunkLoader();
+-        if (loader == null) return;
+-        var sent = loader.getSentChunksRaw();
++        var sent = player.getSentChunkKeys();
++        if (sent == null) return;
+         if (sent.size() <= view.columns.size()) return;
+ 
+         int eyeX = eye.getBlockX() >> 4, eyeZ = eye.getBlockZ() >> 4;
+         int nearest = Integer.MAX_VALUE, chunkX = 0, chunkZ = 0;
+         for (var it = sent.iterator(); it.hasNext(); ) {
+-            long packed = it.nextLong();
++            long packed = it.next();
+             int x = (int) packed, z = (int) (packed >> 32);
+             int dx = eyeX - x, dz = eyeZ - z;
+             int distance = dx * dx + dz * dz;

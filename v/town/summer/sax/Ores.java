@@ -9,7 +9,7 @@ import java.util.*;
 
 /** Finite block allowlist. Block-state IDs are resolved once for this server build. */
 final class Ores {
-    private static final List<Block> ALL =
+    private static final List<Block> ORES =
             List.of(
                     COAL_ORE,
                     DEEPSLATE_COAL_ORE,
@@ -43,7 +43,7 @@ final class Ores {
             throw new IllegalArgumentException("targets 需要使用列表，例如 [all]");
         var list = config.getStringList("targets");
         var allowed = new LinkedHashMap<String, Block>();
-        for (Block b : ALL) allowed.put(BuiltInRegistries.BLOCK.getKey(b).getPath(), b);
+        for (Block b : ORES) allowed.put(BuiltInRegistries.BLOCK.getKey(b).getPath(), b);
         if (list.equals(LEGACY)
                 && !config.contains("config-version", true)
                 && config.getBoolean("natural-lapis", true)) {
@@ -51,19 +51,28 @@ final class Ores {
                     .warning("检测到旧版默认三矿配置，本次启动已升级为全部 19 种。若需固定原列表，请设置 config-version: 2 后重启。");
             list = List.of("all");
         }
-        if (list.equals(List.of("all"))) enabled.putAll(allowed);
-        else
-            for (String name : list) {
-                if (!allowed.containsKey(name))
-                    throw new IllegalArgumentException("targets 不支持 " + name + "，请填写原版矿石方块名。");
-                enabled.put(name, allowed.get(name));
-            }
+        // Keep the meaning of "all" on upgrades. Raw storage blocks require explicit consent.
+        if (list.contains("all")) enabled.putAll(allowed);
+        allowed.put("raw_iron_block", RAW_IRON_BLOCK);
+        allowed.put("raw_copper_block", RAW_COPPER_BLOCK);
+        for (String name : list) {
+            if (name.equals("all")) continue;
+            Block block = allowed.get(name);
+            if (block == null || list.contains("all") && ORES.contains(block))
+                throw new IllegalArgumentException(
+                        "请检查 targets 中的 " + name + "。all 只能与 raw_iron_block、raw_copper_block 组合。");
+            enabled.put(name, block);
+        }
         if (enabled.isEmpty()) throw new IllegalArgumentException("targets 为空，请设置 [all] 或指定矿石。");
-        description =
-                enabled.size() == ALL.size()
-                        ? "全部 19 种（煤、铜、铁、金、红石、青金石、钻石、绿宝石及深层变种，下界金矿、石英、远古残骸）"
-                        : "自定义 " + enabled.size() + "/19 种 " + String.join(", ", enabled.keySet());
-        if (enabled.size() != ALL.size())
+        boolean all = enabled.values().containsAll(ORES);
+        description = all
+                ? "全部 19 种矿石"
+                        + (enabled.containsValue(RAW_IRON_BLOCK) ? "、粗铁块" : "")
+                        + (enabled.containsValue(RAW_COPPER_BLOCK) ? "、粗铜块" : "")
+                : "自定义 " + enabled.size() + " 种 " + String.join(", ", enabled.keySet());
+        if (enabled.containsValue(RAW_IRON_BLOCK) || enabled.containsValue(RAW_COPPER_BLOCK))
+            plugin.getLogger().info("已选粗矿块也会隐藏玩家放置的同类方块，通视后恢复。仅保护矿石可设 targets: [all]。");
+        if (!all)
             plugin.getLogger().warning("保留" + description + "。如需全矿，请设置 targets: [all]。");
         int n = Block.BLOCK_STATE_REGISTRY.size();
         surface = new int[n];
@@ -72,14 +81,12 @@ final class Ores {
         kind = new int[n];
         for (var entry : enabled.entrySet()) {
             Block ore = entry.getValue();
-            Block cover =
-                    entry.getKey().startsWith("deepslate_")
-                            ? DEEPSLATE
-                            : ore == ANCIENT_DEBRIS
-                                            || ore == NETHER_GOLD_ORE
-                                            || ore == NETHER_QUARTZ_ORE
-                                    ? NETHERRACK
-                                    : STONE;
+            Block cover = switch (entry.getKey()) {
+                case "raw_iron_block" -> TUFF;
+                case "raw_copper_block" -> GRANITE;
+                case "ancient_debris", "nether_gold_ore", "nether_quartz_ore" -> NETHERRACK;
+                default -> entry.getKey().startsWith("deepslate_") ? DEEPSLATE : STONE;
+            };
             for (var state : ore.getStateDefinition().getPossibleStates()) {
                 int id = Block.getId(state);
                 surface[id] = Block.getId(cover.defaultBlockState());

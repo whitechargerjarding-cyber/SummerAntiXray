@@ -1,6 +1,8 @@
 package town.summer.sax;
 
-import static town.summer.sax.SummerAntiXray.*;
+import static town.summer.sax.ProjectionStats.rehides;
+import static town.summer.sax.ProjectionStats.restored;
+import static town.summer.sax.ProjectionStats.updates;
 import static town.summer.sax.View.key;
 
 import it.unimi.dsi.fastutil.ints.*;
@@ -41,6 +43,8 @@ final class Publication {
                     id = Hosts.cover(h.col.records, h.index, id, view.mask[id]);
                     rehides.increment();
                 } else restored.increment();
+                if (view.watch != null)
+                    view.watch.block(p, h.col.get(h.index), id, h.hide ? "重新隐藏" : "恢复");
                 view.ctx.writeAndFlush(new ClientboundBlockUpdatePacket(p, Block.stateById(id)));
                 updates.increment();
                 return;
@@ -59,6 +63,8 @@ final class Publication {
                 restored.increment();
             }
             BlockState state = Block.stateById(id);
+            if (view.watch != null)
+                view.watch.block(p, h.col.get(h.index), id, h.hide ? "重新隐藏" : "恢复");
             if (sections == null) {
                 view.ctx.write(new ClientboundBlockUpdatePacket(p, state));
                 updates.increment();

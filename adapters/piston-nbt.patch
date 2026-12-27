@@ -24,5 +24,5 @@
 +            state.putString("Name", cover);
 +            state.remove("Properties");
          } else copy.putString("blockState", cover);
-         SummerAntiXray.effects.increment();
+         ProjectionStats.effects.increment();
          return copy;

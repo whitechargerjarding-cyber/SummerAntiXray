@@ -143,14 +143,14 @@ final class Column {
             int from = input.position();
             Section sec = slices[n] = new Section(input, 4096, 8, mask);
             if (sec.check && (sec.ids != null || containsTarget(sec, mask))) {
-                SummerAntiXray.scanned.increment();
+                ProjectionStats.scanned.increment();
                 if (out == null) out = output(bytes.length);
                 out.write(bytes, last, from - last);
                 sec.maskStart = out.size();
                 encode(sec, n, mask, positions, out, null);
                 sec.maskEnd = out.size();
                 last = input.position();
-            } else SummerAntiXray.skipped.increment();
+            } else ProjectionStats.skipped.increment();
             skipBiomes(input);
             n++;
         }
@@ -283,7 +283,7 @@ final class Column {
         if (sec.width == 4) {
             int n = pos == null ? 0 : pos.size();
             if (compact(sec, section, mask, pos, out, visible)) {
-                SummerAntiXray.encodeNs.add(System.nanoTime() - started);
+                ProjectionStats.encodeNs.add(System.nanoTime() - started);
                 return;
             }
             // Per-position hosts grew the palette beyond sixteen entries.
@@ -356,7 +356,7 @@ final class Column {
             out.write(0);
             put(out, order[0]);
             ChunkLayout.writeLength(out, 0);
-            SummerAntiXray.encodeNs.add(System.nanoTime() - started);
+            ProjectionStats.encodeNs.add(System.nanoTime() - started);
             return;
         }
         boolean direct = size > 256;
@@ -391,54 +391,38 @@ final class Column {
             }
         ChunkLayout.writeLength(out, used / 8);
         out.write(packed, 0, used);
-        SummerAntiXray.encodeNs.add(System.nanoTime() - started);
+        ProjectionStats.encodeNs.add(System.nanoTime() - started);
     }
 
-    // Shared lazy coarse filter. Edge cells always use the live per-view neighbor check.
-    private volatile int[] surface;
-    private volatile byte[] sharedFaces;
+    private volatile OreSurface surface;
 
-    // Only immutable, unedited columns use this mask. Keep boundary faces open
-    // until the per-connection neighbour check; never share disclosure decisions.
-    byte[] faces(Object[] shapes) {
-        byte[] f = sharedFaces;
-        if (f != null) return f;
-        int[] candidates = exposed(shapes);
-        f = new byte[candidates.length];
-        for (int n = 0; n < f.length; n++) {
-            int i = candidates[n], bits = 0;
-            if ((i & 15) == 0 || shapes[state(i - 1)] != null) bits |= 1;
-            if ((i & 15) == 15 || shapes[state(i + 1)] != null) bits |= 2;
-            if (i < 256 || shapes[state(i - 256)] != null) bits |= 4;
-            if (i >= (slices.length << 12) - 256 || shapes[state(i + 256)] != null) bits |= 8;
-            if ((i & 240) == 0 || shapes[state(i - 16)] != null) bits |= 16;
-            if ((i & 240) == 240 || shapes[state(i + 16)] != null) bits |= 32;
-            f[n] = (byte) bits;
-        }
-        return sharedFaces = f;
+    OreSurface surface(Object[] shapes) {
+        OreSurface current = surface;
+        if (current != null) return current;
+        // 同时到达的两个区域可以独立计算，坐标和面标志始终成对发布。
+        current = OreSurface.shared(this, shapes);
+        surface = current;
+        return current;
     }
 
-    int[] exposed(Object[] shapes) {
-        int[] cached = surface;
-        if (cached != null) return cached;
-        if (ores.length == 0) return EMPTY;
-        var list = IntArrayList.wrap(TEMP.get().positions, 0);
-        for (int i : ores) {
-            int x = i & 15, z = (i >>> 4) & 15, y = i >>> 8;
-            if (x == 0
-                    || x == 15
-                    || z == 0
-                    || z == 15
-                    || y == 0
-                    || y == slices.length * 16 - 1
-                    || shapes[state(i - 1)] != null
-                    || shapes[state(i + 1)] != null
-                    || shapes[state(i - 16)] != null
-                    || shapes[state(i + 16)] != null
-                    || shapes[state(i - 256)] != null
-                    || shapes[state(i + 256)] != null) list.add(i);
+    int state(int index, Int2IntOpenHashMap edits) {
+        if (edits != null) {
+            int value = edits.getOrDefault(index, -1);
+            if (value >= 0) return value;
         }
-        return surface = list.size() == ores.length ? ores : list.toIntArray();
+        return state(index);
+    }
+
+    // 仅用于主动诊断。检查实际编码后的调色板，不从已公开集合反推结果。
+    static int readState(byte[] packet, int index) {
+        ByteBuffer data = ByteBuffer.wrap(packet);
+        for (int section = 0; section <= (index >>> 12); section++) {
+            ChunkLayout.skipCounters(data);
+            Section blocks = new Section(data, 4096, 8, null);
+            if (section == (index >>> 12)) return blocks.get(packet, index & 4095);
+            skipBiomes(data);
+        }
+        throw new IllegalArgumentException("section index");
     }
 
     int state(int index) {

@@ -11,12 +11,12 @@
          if ((i & ~INDEX) != 0) throw new IllegalStateException("height");
 --- a/Projection.java
 +++ b/Projection.java
-@@ -190,7 +190,7 @@
-             if (safe != p.getTag())
-                 return new ClientboundBlockEntityDataPacket(p.getPos(), p.getType(), safe);
-         } else if (msg instanceof ClientboundForgetLevelChunkPacket p) {
+@@ -57,7 +57,7 @@
+         if (packet instanceof ClientboundBlockUpdatePacket p) return new Delta(owner, owner.mask).project(p);
+         if (packet instanceof ClientboundSectionBlocksUpdatePacket p) return new Delta(owner, owner.mask).project(p);
+         if (packet instanceof ClientboundForgetLevelChunkPacket p) {
 -            owner.forget(p.pos().x(), p.pos().z());
 +            owner.forget(p.pos().x, p.pos().z);
-         } else if (msg instanceof ClientboundLoginPacket
-                 || msg instanceof ClientboundRespawnPacket) {
-             var spawn =
+         } else if (packet instanceof ClientboundPlayerPositionPacket) {
+             // 先阻止传送前的结果发布，下一次玩家回调再决定是否重算。
+             owner.latest = null;

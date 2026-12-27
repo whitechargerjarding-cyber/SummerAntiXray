@@ -1,6 +1,6 @@
 package town.summer.sax;
 
-import static town.summer.sax.SummerAntiXray.reviews;
+import static town.summer.sax.ProjectionStats.reviews;
 import static town.summer.sax.View.key;
 
 import it.unimi.dsi.fastutil.ints.IntIterator;
@@ -115,9 +115,7 @@ final class VisibilityReview {
             }
             Tracked c = current;
             int i = members.nextInt();
-            int x = c.worldKey.x() * 16 + (i & 15),
-                    z = c.worldKey.z() * 16 + ((i >> 4) & 15),
-                    y = c.shared.column.minimum + (i >> 8);
+            int x = c.blockX(i), y = c.blockY(i), z = c.blockZ(i);
             if (reviewedHit != Long.MIN_VALUE && BlockPos.asLong(x, y, z) == reviewedHit) continue;
             if (c.disclosed.contains(i)) reviewOne(c, i, x, y, z, solid);
         } while (System.nanoTime() < limit);

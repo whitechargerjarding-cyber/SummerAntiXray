@@ -1,10 +1,11 @@
 --- a/Projection.java
 +++ b/Projection.java
-@@ -174,7 +174,6 @@
-                 return new ClientboundLevelParticlesPacket(
-                         particle,
-                         p.isOverrideLimiter(),
--                        p.alwaysShow(),
-                         p.getX(),
-                         p.getY(),
-                         p.getZ(),
+@@ -215,7 +215,7 @@
+         effects.increment();
+         var particle = new BlockParticleOption(block.getType(), Block.stateById(cover));
+         return new ClientboundLevelParticlesPacket(
+-                particle, p.isOverrideLimiter(), p.alwaysShow(),
++                particle, p.isOverrideLimiter(),
+                 p.getX(), p.getY(), p.getZ(), p.getXDist(), p.getYDist(), p.getZDist(),
+                 p.getMaxSpeed(), p.getCount());
+     }

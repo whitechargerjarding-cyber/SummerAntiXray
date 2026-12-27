@@ -35,7 +35,7 @@ public final class Kernel {
 
     public static String observation() {
         if (!armed) return "生成未挂接，请检查 Java Agent 参数和核心版本。";
-        if (sink == null || overlay == null) return "生成记录未接通，请恢复同一版本的三个 JAR 后重启。";
+        if (sink == null || overlay == null) return "生成记录未接通，请恢复同一版本的插件与生成组件后重启。";
         StringJoiner seen = new StringJoiner("、");
         String[] labels = {"钻石常规", "钻石中型", "钻石大型", "钻石埋藏", "残骸大型", "残骸小型", "普通青金石来源", "埋藏青金石来源"};
         for (int i = 0; i < stored.length; i++) if (stored[i].sum() > 0) seen.add(labels[i]);
@@ -82,8 +82,10 @@ public final class Kernel {
         prk = mac("SummerAntiXray/v1".getBytes(UTF_8)).doFinal(key);
     }
 
+    static final String VERSION = "3.2.0-rc2";
+
     public static String version() {
-        return prk == null ? "" : "3.1.0";
+        return prk == null ? "" : VERSION;
     }
 
     static Mac mac(byte[] key) throws GeneralSecurityException {

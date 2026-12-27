@@ -1,5 +1,6 @@
 name: SummerAntiXray
-version: 3.1.0
+version: 3.2.0-rc2
+author: 三明治
 main: town.summer.sax.SummerAntiXray
 description: 基于通视判断的矿石网络隐藏与可选新世界生成保护
 api-version: '26.3'
@@ -8,7 +9,7 @@ load: STARTUP
 commands:
   sax:
     description: 查看帮助和实际保护范围
-    usage: /sax [status|why|update]
+    usage: /sax [status|why|inspect|update]
     permission: summerantixray.admin
   saxstats:
     description: 查看接入、缓存和延迟诊断

@@ -2,13 +2,21 @@ package town.summer.sax;
 
 import io.papermc.paper.ServerBuildInfo;
 
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
+
 import org.bukkit.Server;
 
 import java.io.IOException;
 import java.util.Properties;
 
-/** Wire layout follows the build input. Tested build numbers are for status reporting only. */
+/** 线格式由构建时的协议决定，实测核心列表只用于状态提示。 */
 record Compatibility(int protocol, boolean generation, String testedCores) {
+    // 旧核心在这里使用 location()。所有缓存和发包路径必须用同一种维度 ID。
+    static String dimensionId(ResourceKey<Level> key) {
+        return key.identifier().toString();
+    }
+
     static Compatibility read(SummerAntiXray plugin) throws IOException {
         Properties p = new Properties();
         try (var input = plugin.getResource("sax-build.properties")) {

@@ -125,7 +125,7 @@ final class WorldKey {
     static void start(String level, String mode) throws Exception {
         if (!level.matches("[a-zA-Z0-9_-]{1,64}")) throw new IOException("请检查 level-name");
         Path plugin = Path.of("plugins/SummerAntiXray.jar");
-        Path versioned = Path.of("plugins/SummerAntiXray-3.1.0.jar");
+        Path versioned = Path.of("plugins/SummerAntiXray-" + Kernel.VERSION + ".jar");
         if (Files.isRegularFile(plugin) == Files.isRegularFile(versioned))
             throw new IOException("plugins 中应只有一份 SummerAntiXray.jar");
         try (var jar =
@@ -134,7 +134,7 @@ final class WorldKey {
             if (entry == null
                     || !new String(jar.getInputStream(entry).readAllBytes(), UTF_8)
                             .lines()
-                            .anyMatch("version: 3.1.0"::equals))
+                            .anyMatch(("version: " + Kernel.VERSION)::equals))
                 throw new IOException("请同步更新插件和生成组件");
         }
         boolean auto = mode.equals("auto"), remember = mode.equals("remember");

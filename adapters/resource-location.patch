@@ -1,85 +1,11 @@
---- a/Hosts.java
-+++ b/Hosts.java
-@@ -256,7 +256,7 @@
-             if (a.length == 0) data.remove(TAG);
-             else data.set(TAG, PersistentDataType.INTEGER_ARRAY, a);
-             if (chunk instanceof LevelChunk full) {
--                Key key = new Key(full.getLevel().dimension().identifier().toString(), cx, cz);
-+                Key key = new Key(full.getLevel().dimension().location().toString(), cx, cz);
-                 if (a.length == 0) live.remove(key);
-                 else live.put(key, a);
-             }
---- a/Projection.java
-+++ b/Projection.java
-@@ -201,7 +201,7 @@
-             if (msg instanceof ClientboundRespawnPacket
-                     && owner.sectionCount == sections
-                     && owner.low == spawn.dimensionType().value().minY()
--                    && owner.dimension.equals(spawn.dimension().identifier().toString())) {
-+                    && owner.dimension.equals(spawn.dimension().location().toString())) {
-                 owner.latest = null;
-                 owner.invalidateSight(Long.MIN_VALUE);
-                 owner.revision++;
-@@ -209,8 +209,8 @@
-             owner.clear();
-             owner.sectionCount = sections;
-             owner.low = spawn.dimensionType().value().minY();
--            owner.mask = owner.plugin.ores.mask(spawn.dimension().identifier().toString());
--            owner.dimension = spawn.dimension().identifier().toString();
-+            owner.mask = owner.plugin.ores.mask(spawn.dimension().location().toString());
-+            owner.dimension = spawn.dimension().location().toString();
-             owner.protecting = owner.plugin.protects(owner.dimension);
-         } else if (msg instanceof ClientboundPlayerPositionPacket) {
-             // Fence pre-teleport work, even for a position correction with no
---- a/SummerAntiXray.java
-+++ b/SummerAntiXray.java
-@@ -128,7 +128,7 @@
-     @EventHandler
-     public void init(org.bukkit.event.world.WorldInitEvent event) {
-         var level = ((org.bukkit.craftbukkit.CraftWorld) event.getWorld()).getHandle();
--        String id = level.dimension().identifier().toString();
-+        String id = level.dimension().location().toString();
-         if (!selected(id) || !listening) return;
-         if (level.paperConfig().anticheat.antiXray.enabled) {
-             paperWorlds.add(id);
-@@ -347,7 +347,7 @@
-                                     && (handle.tickCount & 7) == 0
-                                     && channel.isWritable()
-                                     && v.dimension.equals(
--                                            level.dimension().identifier().toString())) {
-+                                            level.dimension().location().toString())) {
-                                 long prior = v.gap;
-                                 v.gap = Long.MIN_VALUE;
-                                 var loader = handle.moonrise$getChunkLoader();
-@@ -394,7 +394,7 @@
-                                         player.getHandle()
-                                                 .level()
-                                                 .dimension()
--                                                .identifier()
-+                                                .location()
-                                                 .toString());
-                             } catch (RuntimeException | LinkageError failure) {
-                                 errors.increment();
-@@ -420,12 +420,7 @@
-         int id = Block.getId(ore.defaultBlockState());
-         if (mask[id] == 0) return;
-         var dim =
--                ((CraftPlayer) e.getPlayer())
--                        .getHandle()
--                        .level()
--                        .dimension()
--                        .identifier()
--                        .toString();
-+                ((CraftPlayer) e.getPlayer()).getHandle().level().dimension().location().toString();
-         for (View v : sessions.values()) v.placed(dim, b.getX(), b.getY(), b.getZ(), id);
+--- a/Compatibility.java
++++ b/Compatibility.java
+@@ -14,7 +14,7 @@
+ record Compatibility(int protocol, boolean generation, String testedCores) {
+     // 旧核心在这里使用 location()。所有缓存和发包路径必须用同一种维度 ID。
+     static String dimensionId(ResourceKey<Level> key) {
+-        return key.identifier().toString();
++        return key.location().toString();
      }
  
-@@ -493,7 +488,7 @@
-         var skippedByPaper = new ArrayList<String>();
-         for (var world : getServer().getWorlds()) {
-             var level = ((org.bukkit.craftbukkit.CraftWorld) world).getHandle();
--            String id = level.dimension().identifier().toString();
-+            String id = level.dimension().location().toString();
-             if (protects(id)) active.add(id);
-             if (paperWorlds.contains(id)) skippedByPaper.add(id);
-             if (detail)
+     static Compatibility read(SummerAntiXray plugin) throws IOException {

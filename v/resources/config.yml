@@ -5,4 +5,6 @@ enabled: true
 worlds: [all]
 # 默认全部 19 种矿石，含玩家放置的矿石。只保护部分时逐项列出普通和深层变种。
 # targets: [diamond_ore, deepslate_diamond_ore, ancient_debris]
+# 可选大型矿脉保护。按方块类型隐藏，也影响玩家放置的粗铁块、粗铜块。
+# targets: [all, raw_iron_block, raw_copper_block]
 targets: [all]

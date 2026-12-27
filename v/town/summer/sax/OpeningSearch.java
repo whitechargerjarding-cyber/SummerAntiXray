@@ -1,132 +1,176 @@
 package town.summer.sax;
 
-import static town.summer.sax.SummerAntiXray.openingChecks;
-import static town.summer.sax.SummerAntiXray.openingHits;
+import static town.summer.sax.ProjectionStats.openingChecks;
+import static town.summer.sax.ProjectionStats.openingHits;
 import static town.summer.sax.View.key;
 
 import net.minecraft.core.BlockPos;
 
 import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLongArray;
 
-/** Scheduler-owned cursor. Keep only coordinates across grants, never a visibility decision. */
+/** 从开口方向选出优先检查的矿位。跨时间片只保留搜索进度和坐标，通视必须现算。 */
 final class OpeningSearch {
     private static final int BANDS = 8;
     private static final int CANDIDATES = 128;
-    private long hole = Long.MIN_VALUE;
-    private int openingBand, openingLeft;
-    private double openingBest;
-    private long openingTarget;
+    private static final long NONE = Long.MIN_VALUE;
+    // Netty 写入坐标，玩家调度器取走。只有最近开口可以启动远处搜索。
+    private final AtomicLongArray holes = new AtomicLongArray(new long[]{NONE, NONE, NONE});
+    private long hole = NONE;
+    private int nextBand, remaining;
+    private double bestAlignment;
+    private long target;
+
+    void offer(BlockPos pos, View.Eye eye) {
+        if (eye == null) return;
+        long candidate = pos.asLong();
+        double distance = distanceSq(candidate, eye);
+        for (int i = 0; i < holes.length(); i++) {
+            long prior = holes.get(i);
+            if (prior == candidate) return;
+            if (prior == NONE) {
+                holes.set(i, candidate);
+                return;
+            }
+            double previous = distanceSq(prior, eye);
+            if (distance < previous) {
+                long displaced = holes.getAndSet(i, candidate);
+                if (displaced == NONE) return;
+                candidate = displaced;
+                distance = previous;
+            }
+            // 额外两个位置只用于近处探测，避免远处的频繁变化占槽。
+            if (distance > 3 * 8 * 8) return;
+        }
+    }
+
+    private static double distanceSq(long p, View.Eye eye) {
+        double x = BlockPos.getX(p) + .5 - eye.x();
+        double y = BlockPos.getY(p) + .5 - eye.y();
+        double z = BlockPos.getZ(p) + .5 - eye.z();
+        return x * x + y * y + z * z;
+    }
+
+    void discardHints() {
+        for (int i = 0; i < holes.length(); i++) holes.set(i, NONE);
+    }
+
+    boolean take(View view, boolean local, long start, long allowance) {
+        boolean started = false;
+        // Netty 可能在上轮取走前一个位置之后才写入后一个位置，不能遇空就停。
+        for (int i = 0; i < holes.length(); i++) {
+            if (holes.get(i) == NONE) continue;
+            long pos = holes.getAndSet(i, NONE);
+            if (pos == NONE) continue;
+            if (!started) start(pos);
+            if (local && (!started || System.nanoTime() - start < allowance)) checkNear(view, pos);
+            started = true;
+        }
+        return started;
+    }
 
     boolean pending() {
-        return hole != Long.MIN_VALUE;
+        return hole != NONE;
     }
 
     void clear() {
-        hole = Long.MIN_VALUE;
+        hole = NONE;
     }
 
-    void start(long position) {
+    private void start(long position) {
         hole = position;
-        openingBand = 1;
-        openingLeft = CANDIDATES;
-        openingBest = 0;
-        openingTarget = Long.MIN_VALUE;
+        nextBand = 1;
+        remaining = CANDIDATES;
+        bestAlignment = 0;
+        target = NONE;
     }
 
-    // At high chunk arrival rates a newly loaded ore may never have been traced.
-    // Sample at most eight loaded columns through a nearby opening, using only their
-    // sparse position lists. Rank one candidate. Normal tracing and publication still apply.
+    // 返回 false 表示预算用尽，保留游标，下次从尚未检查的高度带继续。
     boolean resume(View view, long start, long allowance) {
-        double ox = view.ox, oy = view.oy, oz = view.oz;
-        double a = BlockPos.getX(hole) + .5 - ox,
-                b = BlockPos.getY(hole) + .5 - oy,
-                d = BlockPos.getZ(hole) + .5 - oz;
-        double step = Math.max(Math.abs(a), Math.abs(d));
+        double dx = BlockPos.getX(hole) + .5 - view.ox;
+        double dy = BlockPos.getY(hole) + .5 - view.oy;
+        double dz = BlockPos.getZ(hole) + .5 - view.oz;
+        double step = Math.max(Math.abs(dx), Math.abs(dz));
         if (step < .5 || step > 12) return true;
-        // An opening intersecting eye height also admits horizontal rays.
-        if (Math.abs(b) < .5) b = 0;
-        search:
-        while (openingBand <= BANDS) {
+        if (Math.abs(dy) < .5) dy = 0; // 开口横跨眼位高度，允许水平延伸。
+
+        while (nextBand <= BANDS) {
             if (System.nanoTime() - start >= allowance) return false;
-            int n = openingBand++;
-            double f = 16 * n / step;
-            int cx = (int) Math.floor(ox + a * f) >> 4, cz = (int) Math.floor(oz + d * f) >> 4;
-            Tracked col = view.columns.get(key(cx, cz));
-            if (col == null) break;
-            // Column.encode appends in increasing local-index (hence height) order.
-            // Skip unrelated depth bands without exhausting the candidate quota.
-            Column base = col.shared.column;
-            double height = oy + b * f - base.minimum, radius = 16 + f * .5;
+            double scale = 16 * nextBand++ / step;
+            int cx = (int) Math.floor(view.ox + dx * scale) >> 4;
+            int cz = (int) Math.floor(view.oz + dz * scale) >> 4;
+            Tracked column = view.columns.get(key(cx, cz));
+            if (column == null) break;
+            double height = view.oy + dy * scale - column.shared.column.minimum;
+            double radius = 16 + scale * .5;
             int low = (int) Math.floor(height - radius) << 8;
             int high = (int) Math.ceil(height + radius) << 8;
-            // Do not build or validate an entire surface just to inspect a narrow
-            // height band. Merge sparse additions here if the surface is cold.
-            var edits = col.edits;
-            boolean ready = col.validated == col.border;
-            boolean merged = edits != null && col.indexed == edits;
-            int[] active = ready ? col.exposed : merged ? col.surface : base.ores;
-            int[] extra = ready || merged ? Column.EMPTY : col.additions;
-            for (int pass = extra.length == 0 ? 1 : 0; pass < 2; pass++) {
-                int[] band = pass == 0 ? extra : active;
-                int j = Arrays.binarySearch(band, low);
-                for (j = j < 0 ? ~j : j; j < band.length && band[j] < high; j++) {
-                    if (--openingLeft < 0) break search;
-                    int i = band[j];
-                    if (col.disclosed.contains(i)
-                            || edits != null && view.mask[col.read(i, edits)] == 0) continue;
-                    double y = base.minimum + (i >> 8) + .5 - oy;
-                    double x = (cx << 4) + (i & 15) + .5 - ox,
-                            z = (cz << 4) + ((i >> 4) & 15) + .5 - oz;
-                    double dot = x * a + y * b + z * d;
-                    if (dot <= 0) continue;
-                    double alignment = dot * dot / (x * x + y * y + z * z);
-                    if (alignment <= openingBest) continue;
-                    openingBest = alignment;
-                    openingTarget =
-                            BlockPos.asLong(
-                                    (cx << 4) + (i & 15),
-                                    base.minimum + (i >> 8),
-                                    (cz << 4) + ((i >> 4) & 15));
-                    // A target centered on a horizontal opening at eye height
-                    // deserves the first exact test. This is never a disclosure.
-                    if (b == 0 && Math.abs(y) < .5 && Math.abs(x * d - z * a) < 1e-7) break search;
-                }
-            }
+            if (rankBand(view, column, low, high, dx, dy, dz)) break;
         }
-        openingBand = BANDS + 1; // Ranking finished, even if this grant cannot afford the ray.
-        if (openingTarget != Long.MIN_VALUE) {
-            if (System.nanoTime() - start >= allowance) return false;
-            int x = BlockPos.getX(openingTarget),
-                    y = BlockPos.getY(openingTarget),
-                    z = BlockPos.getZ(openingTarget);
-            Tracked chosen = view.columns.get(key(x >> 4, z >> 4));
-            if (chosen == null) return true;
-            openingChecks.increment();
-            view.check(chosen, chosen.index(x, y, z), null);
-            if (view.hasReveals()) openingHits.increment();
-        }
+        // 排序完成后即使没有时间做射线，下次也只需重新核对目标。
+        nextBand = BANDS + 1;
+        if (target == NONE) return true;
+        if (System.nanoTime() - start >= allowance) return false;
+
+        int x = BlockPos.getX(target), y = BlockPos.getY(target), z = BlockPos.getZ(target);
+        Tracked chosen = view.columns.get(key(x >> 4, z >> 4));
+        if (chosen == null) return true;
+        openingChecks.increment();
+        view.check(chosen, chosen.index(x, y, z), null);
+        if (view.hasReveals()) openingHits.increment();
         return true;
     }
 
-    // Look immediately behind an opened wall before materializing a cold
-    // surface. This is just an ordering hint: view.check() still tests the live
-    // target, all six neighbors and the full visibility rule on this grant.
-    void checkNear(View view) {
+    // 候选额度耗尽或找到正对水平开口的目标时结束整个搜索。
+    private boolean rankBand(View view, Tracked column, int low, int high, double dx, double dy, double dz) {
+        // 表面索引还没准备好时先查新增矿，再查共享矿位。三种列表都按高度排序。
+        var edits = column.edits;
+        int[] surface = column.openingCandidates();
+        int[] main = surface == null ? column.shared.column.ores : surface;
+        int[] additions = surface == null ? column.additions : Column.EMPTY;
+        for (int pass = additions.length == 0 ? 1 : 0; pass < 2; pass++) {
+            int[] band = pass == 0 ? additions : main;
+            int first = Arrays.binarySearch(band, low);
+            if (first < 0) first = ~first;
+            for (int offset = first; offset < band.length && band[offset] < high; offset++) {
+                if (--remaining < 0) return true;
+                int index = band[offset];
+                if (column.disclosed.contains(index)) continue;
+                if (edits != null && view.mask[column.shared.column.state(index, edits)] == 0) continue;
+
+                int bx = column.blockX(index), by = column.blockY(index), bz = column.blockZ(index);
+                double x = bx + .5 - view.ox, y = by + .5 - view.oy, z = bz + .5 - view.oz;
+                double dot = x * dx + y * dy + z * dz;
+                if (dot <= 0) continue;
+                // 开口方向固定，比较夹角余弦的平方可省去开方和公共分母。
+                double alignment = dot * dot / (x * x + y * y + z * z);
+                if (alignment <= bestAlignment) continue;
+                bestAlignment = alignment;
+                target = BlockPos.asLong(bx, by, bz);
+                if (dy == 0 && Math.abs(y) < .5 && Math.abs(x * dz - z * dx) < 1e-7) return true;
+            }
+        }
+        return false;
+    }
+
+    // 先沿主轴试探墙后四格，找到矿物仍要走完整的通视检查。
+    private static void checkNear(View view, long hole) {
         int x = BlockPos.getX(hole), y = BlockPos.getY(hole), z = BlockPos.getZ(hole);
         double dx = x + .5 - view.ox, dy = y + .5 - view.oy, dz = z + .5 - view.oz;
-        double m = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
-        if (m < .5 || m > 8) return;
-        int a = Math.abs(dx) == m ? (dx < 0 ? -1 : 1) : 0;
-        int b = a == 0 && Math.abs(dy) == m ? (dy < 0 ? -1 : 1) : 0;
-        int c = a == 0 && b == 0 ? (dz < 0 ? -1 : 1) : 0;
-        for (int i = 1; i <= 4; i++) {
-            x += a;
-            y += b;
-            z += c;
+        double longest = Math.max(Math.abs(dx), Math.max(Math.abs(dy), Math.abs(dz)));
+        if (longest < .5 || longest > 8) return;
+        int stepX = Math.abs(dx) == longest ? (dx < 0 ? -1 : 1) : 0;
+        int stepY = stepX == 0 && Math.abs(dy) == longest ? (dy < 0 ? -1 : 1) : 0;
+        int stepZ = stepX == 0 && stepY == 0 ? (dz < 0 ? -1 : 1) : 0;
+        for (int i = 0; i < 4; i++) {
+            x += stepX;
+            y += stepY;
+            z += stepZ;
             int id = view.sight.get(x, y, z);
             if (id < 0) return;
             if (view.mask[id] != 0) {
-                view.check(view.sight.cached, view.sight.cached.index(x, y, z), null);
+                var column = view.sight.cached;
+                view.check(column, column.index(x, y, z), null);
                 return;
             }
             if (view.plugin.shapes[id] == null) return;

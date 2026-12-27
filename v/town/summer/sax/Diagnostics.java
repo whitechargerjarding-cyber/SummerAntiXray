@@ -1,181 +1,134 @@
 package town.summer.sax;
 
-import static town.summer.sax.SummerAntiXray.*;
-
 import net.minecraft.world.level.block.Block;
-
+import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
-/** One point, one connection. Never reads a world, touches a sweep cursor or sends a block. */
+/** 准星选点归玩家区域线程，查询和跟踪归目标连接的 Netty 线程。诊断不会触发补发。 */
 final class Diagnostics {
-    static void why(SummerAntiXray plugin, CommandSender sender, String[] args) {
+    private static final int REACH = 6;
+    private static final int MAX_PROBE_DISTANCE = 256;
+
+    private Diagnostics() {}
+
+    static void point(SummerAntiXray plugin, CommandSender sender, String[] args) {
+        boolean inspect = args[0].equalsIgnoreCase("inspect");
+        if (inspect && args.length == 1 && sender instanceof Player player) {
+            player.getScheduler().run(plugin, task -> aim(plugin, player), null);
+            return;
+        }
+
+        String usage = "/sax " + args[0] + " <在线玩家> <方块X> <Y> <Z>";
+        if (args.length != 5) {
+            sender.sendMessage(usage);
+            return;
+        }
         int x, y, z;
         try {
-            if (args.length != 5) throw new NumberFormatException();
             x = Integer.parseInt(args[2]);
             y = Integer.parseInt(args[3]);
             z = Integer.parseInt(args[4]);
-        } catch (NumberFormatException e) {
-            sender.sendMessage("/sax why <在线玩家> <方块X> <Y> <Z>");
+        } catch (NumberFormatException invalidCoordinate) {
+            sender.sendMessage(usage);
             return;
         }
-        Player player = plugin.getServer().getPlayerExact(args[1]);
-        View view = player == null ? null : plugin.sessions.get(player.getUniqueId());
+        Player target = plugin.getServer().getPlayerExact(args[1]);
+        query(plugin, sender, target, x, y, z, inspect);
+    }
+
+    private static void aim(SummerAntiXray plugin, Player player) {
+        var eye = player.getEyeLocation();
+        var world = eye.getWorld();
+        // 原版计算碰撞形状时可能查询相邻方块，多检查一格，避免跨区域或加载新区块。
+        int margin = REACH + 1;
+        for (int x = (eye.getBlockX() - margin) >> 4; x <= (eye.getBlockX() + margin) >> 4; x++) {
+            for (int z = (eye.getBlockZ() - margin) >> 4; z <= (eye.getBlockZ() + margin) >> 4; z++) {
+                if (!Bukkit.isOwnedByCurrentRegion(world, x, z) || !world.isChunkLoaded(x, z)) {
+                    player.sendMessage("附近区块未就绪，请用 /sax inspect <玩家> <x> <y> <z>。");
+                    return;
+                }
+            }
+        }
+        var block = player.getTargetBlockExact(REACH);
+        if (block == null) {
+            player.sendMessage("请对准六格内的方块，或指定在线玩家和坐标。");
+            return;
+        }
+        query(plugin, player, player, block.getX(), block.getY(), block.getZ(), true);
+    }
+
+    private static void query(SummerAntiXray plugin, CommandSender sender, Player target,
+                              int x, int y, int z, boolean inspect) {
+        View view = target == null ? null : plugin.sessions.get(target.getUniqueId());
         if (view == null || view.closed || view.ctx == null) {
             sender.sendMessage("目标离线或网络保护未接入。");
             return;
         }
-        var id = player.getUniqueId();
-        view.ctx
-                .executor()
-                .execute(
-                        () -> {
-                            String info =
-                                    plugin.sessions.get(id) == view && !view.closed
-                                            ? explain(view, x, y, z)
-                                            : "连接已发生变化，请重查。";
-                            String text =
-                                    "SAX_WHY "
-                                            + args[1]
-                                            + " ("
-                                            + x
-                                            + ", "
-                                            + y
-                                            + ", "
-                                            + z
-                                            + ") "
-                                            + info;
-                            if (!plugin.isEnabled()) return;
-                            if (sender instanceof Player p) {
-                                p.getScheduler().run(plugin, t -> p.sendMessage(text), null);
-                            } else plugin.getLogger().info(text);
-                        });
+
+        var id = target.getUniqueId();
+        String dimension = view.dimension;
+        String prefix = (inspect ? "SAX_INSPECT " : "SAX_WHY ")
+                + target.getName() + " (" + x + ", " + y + ", " + z + ") ";
+        view.ctx.executor().execute(() -> {
+            boolean current = plugin.sessions.get(id) == view && !view.closed
+                    && dimension.equals(view.dimension);
+            String result = current ? describe(view, x, y, z, inspect) : "连接或世界已发生变化，请重查。";
+            if (!plugin.isEnabled()) return;
+            if (sender instanceof Player player) {
+                player.getScheduler().run(plugin, task -> player.sendMessage(prefix + result), null);
+            } else {
+                plugin.getLogger().info(prefix + result);
+            }
+        });
         if (!(sender instanceof Player)) sender.sendMessage("诊断结果见服务端日志。");
     }
 
-    private static String explain(View v, int x, int y, int z) {
-        if (!v.protecting) return "当前世界未启用网络保护。";
-        Tracked c = v.columns.get(View.key(x >> 4, z >> 4));
-        if (c == null) return "连接未追踪该列，可能未下发或已卸载。";
-        Column column = c.shared.column;
-        if (y < column.minimum || y >= column.minimum + 16 * column.slices.length) return "超出世界高度。";
-        int i = c.index(x, y, z);
-        int id = c.get(i);
+    private static String describe(View view, int x, int y, int z, boolean inspect) {
+        String result = explain(view, x, y, z);
+        if (!view.protecting || y < view.low || y >= view.low + 16 * view.sectionCount)
+            return result;
+        BlockWatch watch = view.watch;
+        if (watch != null && !watch.expired() && watch.matches(x, y, z))
+            return result + watch.report();
+        if (!inspect) return result;
+        view.watch = new BlockWatch(x, y, z);
+        return result + "。已跟踪此连接的这个位置 30 秒，重复查询看更新。出站结果不代表客户端已收到。";
+    }
+
+    private static String explain(View view, int x, int y, int z) {
+        if (!view.protecting) return "当前世界未启用网络保护。";
+        Tracked column = view.columns.get(View.key(x >> 4, z >> 4));
+        if (column == null) return "连接未追踪该列，可能未下发或已卸载。";
+        Column base = column.shared.column;
+        if (y < base.minimum || y >= base.minimum + 16 * base.slices.length) return "超出世界高度。";
+
+        int index = column.index(x, y, z);
+        int id = column.get(index);
         if (id < 0) return "缺少区块快照。";
-        int mask = v.plugin.ores.mask(v.dimension)[id];
+        int mask = view.plugin.ores.mask(view.dimension)[id];
         if (mask == 0) return "非保护目标，普通方块原样通过。快照不跟踪同遮挡形状的普通替换。";
-        int shown = c.disclosed.contains(i) ? id : Hosts.cover(c.records, i, id, mask);
+        int shown = column.disclosed.contains(index) ? id : Hosts.cover(column.records, index, id, mask);
         String states = "快照=" + Block.stateById(id) + " 插件投影=" + Block.stateById(shown);
-        var eye = v.latest;
+
+        var eye = view.latest;
         if (eye == null) return states + " 尚无眼位。";
-        if (Math.max(Math.max(Math.abs(x - eye.x()), Math.abs(z - eye.z())), Math.abs(y - eye.y()))
-                > 256) return states + " 超出单点诊断范围。";
-        Sight probe = new Sight(v, false);
+        if (Math.abs(x - eye.x()) > MAX_PROBE_DISTANCE
+                || Math.abs(y - eye.y()) > MAX_PROBE_DISTANCE
+                || Math.abs(z - eye.z()) > MAX_PROBE_DISTANCE) return states + " 超出单点诊断范围。";
+
+        Sight probe = new Sight(view, false);
         probe.diagnostic = true;
         probe.begin(eye);
         boolean sealed = probe.sealed(x, y, z);
         boolean visible = !sealed && probe.visible(x, y, z);
-        String reason = visible ? "通视" : probe.missing ? "路径快照不全" : sealed ? "六面封闭" : "采样不通";
-        String blocker = visible || probe.firstBlock == null ? "" : " 首个采样阻挡=" + probe.firstBlock;
-        return states
-                + " 眼位="
-                + eye
-                + " 当前复算="
-                + reason
-                + blocker
-                + " 待办="
-                + v.pending
-                + (eye != v.latest ? " 眼位已变化，请重查" : "");
-    }
+        String reason;
+        if (visible) reason = "通视";
+        else if (probe.missing) reason = "路径快照不全";
+        else reason = sealed ? "六面封闭" : "采样不通";
 
-    static void stats(SummerAntiXray plugin, CommandSender sender) {
-        sender.sendMessage(
-                "SAX_STATS cache="
-                        + plugin.cache.size()
-                        + " builds="
-                        + builds
-                        + " hits="
-                        + hits
-                        + " skip="
-                        + skipped
-                        + " scan="
-                        + scanned
-                        + " masks="
-                        + projected
-                        + " changes="
-                        + changes
-                        + " same="
-                        + same
-                        + " visits="
-                        + visits
-                        + " sealed="
-                        + blocked
-                        + " reused="
-                        + reusedColumns
-                        + " reviews="
-                        + reviews
-                        + " rehides="
-                        + rehides
-                        + " updates="
-                        + updates
-                        + " groupSkips="
-                        + slabs
-                        + " faceSkips="
-                        + faceSkips
-                        + " coneSkips="
-                        + coneSkips
-                        + " reads="
-                        + stateReads
-                        + " shadowSkips="
-                        + shadowSkips
-                        + " rays="
-                        + rays
-                        + " restores="
-                        + restored
-                        + " stale="
-                        + stale
-                        + " errors="
-                        + errors
-                        + " decodeNs="
-                        + decodeNs
-                        + " traceNs="
-                        + traceNs
-                        + " openingChecks="
-                        + openingChecks
-                        + " openingHits="
-                        + openingHits
-                        + " users="
-                        + plugin.sessions.size()
-                        + " compareNs="
-                        + compareNs
-                        + " encodeNs="
-                        + encodeNs
-                        + " retained="
-                        + retained
-                        + " effects="
-                        + effects
-                        + " peakDecode="
-                        + peakDecode
-                        + " slow="
-                        + slow
-                        + " writes="
-                        + writes
-                        + " queueNs="
-                        + queueNs
-                        + " maxQueue="
-                        + maxQueue
-                        + " over="
-                        + plugin.budget.over
-                        + " deferred="
-                        + plugin.budget.deferred
-                        + " peakBudget="
-                        + plugin.budget.maxSpent
-                        + " maxWait="
-                        + maxWait
-                        + " prepares="
-                        + prepares
-                        + " pending="
-                        + plugin.sessions.values().stream().mapToInt(v -> v.pending).sum());
+        String blocker = visible || probe.firstBlock == null ? "" : " 首个采样阻挡=" + probe.firstBlock;
+        return states + " 眼位=" + eye + " 当前复算=" + reason + blocker + " 待办=" + view.pending
+                + (eye != view.latest ? " 眼位已变化，请重查" : "");
     }
 }

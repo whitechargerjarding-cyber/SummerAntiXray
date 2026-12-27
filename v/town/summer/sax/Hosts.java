@@ -220,7 +220,7 @@ final class Hosts implements Listener {
             data.set(TAG, PersistentDataType.INTEGER_ARRAY, next);
             if (chunk instanceof LevelChunk full)
                 live.put(
-                        new Key(full.getLevel().dimension().identifier().toString(), cx, cz), next);
+                        new Key(Compatibility.dimensionId(full.getLevel().dimension()), cx, cz), next);
             return true;
         }
     }
@@ -329,7 +329,7 @@ final class Hosts implements Listener {
             if (a.length == 0) data.remove(TAG);
             else data.set(TAG, PersistentDataType.INTEGER_ARRAY, a);
             if (chunk instanceof LevelChunk full) {
-                Key key = new Key(full.getLevel().dimension().identifier().toString(), cx, cz);
+                Key key = new Key(Compatibility.dimensionId(full.getLevel().dimension()), cx, cz);
                 if (a.length == 0) live.remove(key);
                 else live.put(key, a);
             }

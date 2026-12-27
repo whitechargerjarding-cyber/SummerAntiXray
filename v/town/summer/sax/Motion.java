@@ -91,7 +91,7 @@ final class Motion {
             state.get().putString("Name", cover);
             state.get().remove("Properties");
         } else copy.putString("blockState", cover);
-        SummerAntiXray.effects.increment();
+        ProjectionStats.effects.increment();
         return copy;
     }
 }

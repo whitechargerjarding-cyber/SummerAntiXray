@@ -1,5 +1,6 @@
 """Build against a local, initialized Paper-family server directory."""
 import argparse
+import sys
 import json
 import os
 from pathlib import Path
@@ -141,6 +142,10 @@ def main():
         artifacts.mkdir()
         package(work, artifacts, [server, *args.server.glob("libraries/**/*.jar")],
                 21 if version.startswith("1.") else 25, joint)
+        if joint:
+            bundle = work / "bundle"
+            subprocess.run([sys.executable, here / "single/bundle.py", artifacts, bundle], check=True)
+            artifacts = bundle
         shutil.copytree(artifacts, output)
         print(output)
 
