@@ -42,7 +42,8 @@ public final class Bukkit {
     cp = os.pathsep.join(map(str, [work, network, *jars]))
     args = work / "args.txt"
     args.write_text('-cp "' + cp.replace(chr(92), '/') + '"', encoding="utf8")
-    for protocol in range(766, 778):
+    protocols = (777,) if sys.argv[3:] == ["--lab-26"] else range(766, 778)
+    for protocol in protocols:
         network.write_bytes(outer.read(f"network/{protocol}.jar"))
         with zipfile.ZipFile(network) as inner:
             check_classes(inner, 65 if protocol < 775 else 69)
@@ -52,9 +53,9 @@ public final class Bukkit {
                            inner.read("sax-build.properties").decode("ascii").splitlines())
             assert int(profile["protocol"]) == protocol
             assert profile["generation"] == ("true" if protocol == 777 else "false")
-        if protocol == 766:
+        if protocol == protocols[0]:
             subprocess.run(["javac", "-J-Dfile.encoding=UTF-8", "-proc:none", "-d", work,
                             "@" + str(args), stub, api, engine / "tests/LayoutCheck.java"], check=True)
         subprocess.run(["java", "-Dfile.encoding=UTF-8", "-ea",
-                        f"-Dtest.protocol={protocol}", "@" + str(args),
+                        f"-Dtest.protocol={protocol}", "-cp", cp,
                         "town.summer.sax.LayoutCheck"], check=True)

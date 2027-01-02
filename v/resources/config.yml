@@ -8,3 +8,7 @@ worlds: [all]
 # 可选大型矿脉保护。按方块类型隐藏，也影响玩家放置的粗铁块、粗铜块。
 # targets: [all, raw_iron_block, raw_copper_block]
 targets: [all]
+# 实验功能。仅主世界 Y<16，有完整岩壁挡住的无光空气。修改后重启。
+cave-mask: false
+# 人工确认作弊后，回收临封时背包内全部普通矿产。仅适用于独立本地背包。
+reclaim-minerals: false

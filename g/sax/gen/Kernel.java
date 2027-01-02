@@ -82,7 +82,7 @@ public final class Kernel {
         prk = mac("SummerAntiXray/v1".getBytes(UTF_8)).doFinal(key);
     }
 
-    static final String VERSION = "3.2.0-rc3";
+    static final String VERSION = "4.0.0-lab5";
 
     public static String version() {
         return prk == null ? "" : VERSION;

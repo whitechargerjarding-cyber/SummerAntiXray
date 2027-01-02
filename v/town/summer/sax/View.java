@@ -24,6 +24,8 @@ final class View extends ChannelOutboundHandlerAdapter {
     private static final int NEAR_RADIUS = 12;
     private static final int NEAR_LIMIT = 96;
     private static final int SWEEP_LIMIT = 768;
+    private static final int[] LANDING_OFFSETS = {0, 1, -1, 2, -2};
+    private static final int LANDING_COUNT = LANDING_OFFSETS.length * LANDING_OFFSETS.length;
 
     static long key(int x, int z) {
         // Long.hashCode 直接异或高低位，原始坐标会让整条对角线挤进同一桶。
@@ -38,6 +40,7 @@ final class View extends ChannelOutboundHandlerAdapter {
     volatile ChannelHandlerContext ctx;
     volatile boolean closed;
     volatile Object ticker;
+    volatile OreHistory history;
 
     // Netty 安装地形和单格编辑。active 只包含当前客户端仍有公开矿位的列。
     final ConcurrentHashMap<Long, Tracked> columns = new ConcurrentHashMap<>();
@@ -47,14 +50,17 @@ final class View extends ChannelOutboundHandlerAdapter {
     volatile boolean protecting;
     int low, sectionCount;
     BlockWatch watch;
+    volatile CaveView caves;
+    volatile long worldEpoch, lastLens;
     volatile long revision, geometry, arrivals;
-    volatile long changedAt = Long.MIN_VALUE, changedCell;
+    volatile long changedAt = Long.MIN_VALUE, changedCell, changedEnd;
 
     // 调度器发布当前眼位，Netty 发布开口提示。版本核对失败时丢弃待发结果。
     record Eye(double x, double y, double z) {}
     volatile Eye latest;
     volatile long eyeColumn = Long.MIN_VALUE;
-    private volatile long camera;
+    // 过期批次只请求复算。不能把重试当成地形变化，否则队列中更新的结果也会被丢弃。
+    private volatile long retryRequests;
     volatile int pending;
     private final AtomicLong urgent = new AtomicLong(Long.MIN_VALUE);
     private final OpeningSearch search = new OpeningSearch();
@@ -65,14 +71,17 @@ final class View extends ChannelOutboundHandlerAdapter {
     private final ArrayList<Hit> allow = new ArrayList<>();
     double ox, oy, oz;
     long gap = Long.MIN_VALUE;
-    private long last = -1, received;
+    private long last = -1, received, sweepGeometry;
+    private long retried, scanEpoch;
     private long passId, eyeSerial, priorityEye = -1;
     private int nextNearby = -1, nextIndex;
     private boolean incremental;
-    private double hx, hy, hz;
+    private final EditBounds bounds = new EditBounds();
 
     private Iterator<Tracked> sweep, skyline;
     private Tracked sweepColumn;
+    private long landing = Long.MIN_VALUE;
+    private int landingSlot, landingMissing, landingVisited;
     private int[] indices = Column.EMPTY;
     private int cursor;
     private long scanEye = -1, scanBorder;
@@ -82,7 +91,7 @@ final class View extends ChannelOutboundHandlerAdapter {
     private Budget.Slice previous;
     private long queued;
     private int missed;
-    private int faceCount, reused, visited, enclosed, grouped, outside;
+    private int faceCount, reused, visited, enclosed, grouped, outside, outsideColumns;
 
     View(SummerAntiXray p) {
         plugin = p;
@@ -135,6 +144,7 @@ final class View extends ChannelOutboundHandlerAdapter {
 
     void clear() {
         watch = null;
+        caves = null;
         search.discardHints();
         columns.values().forEach(t -> plugin.release(t.worldKey, t.shared));
         columns.clear();
@@ -165,6 +175,7 @@ final class View extends ChannelOutboundHandlerAdapter {
         Tracked t = columns.remove(key(x, z));
         if (t != null) {
             active.remove(t);
+            if (caves != null) caves.forget(t);
             adjacent(x, z);
             plugin.release(t.worldKey, t.shared);
             invalidateSight(Long.MIN_VALUE);
@@ -202,7 +213,11 @@ final class View extends ChannelOutboundHandlerAdapter {
     }
 
     void invalidateSight(long cell) {
-        review.invalidate(cell);
+        invalidateSight(cell, cell);
+    }
+
+    void invalidateSight(long low, long high) {
+        review.invalidate(low, high);
     }
 
     static int distance(long a, long b) {
@@ -225,22 +240,8 @@ final class View extends ChannelOutboundHandlerAdapter {
         return column.exposed;
     }
 
-    // 若改动影响了某格通视，眼位到目标中心的线段必在各轴上经过改动中心 ±1。
-    // 该范围包含目标和改动自身的两个半格，也包含相邻格的露出面变化。
-    boolean affected(int x, int y, int z, double hx, double hy, double hz) {
-        return intersects(x + .5 - ox, y + .5 - oy, z + .5 - oz, hx, hy, hz, 1.000001);
-    }
-
-    // 线段与扩大的改动方块必须在三个坐标轴和三个叉积轴上都重叠。
-    // 只用于排除不相关的目标，命中后仍须逐格验证视线。
-    static boolean intersects(double x, double y, double z, double hx, double hy, double hz,
-            double radius) {
-        if (hx > Math.max(0, x) + radius || hx < Math.min(0, x) - radius
-                || hy > Math.max(0, y) + radius || hy < Math.min(0, y) - radius
-                || hz > Math.max(0, z) + radius || hz < Math.min(0, z) - radius) return false;
-        return Math.abs(x * hy - y * hx) <= radius * (Math.abs(x) + Math.abs(y))
-                && Math.abs(x * hz - z * hx) <= radius * (Math.abs(x) + Math.abs(z))
-                && Math.abs(y * hz - z * hy) <= radius * (Math.abs(y) + Math.abs(z));
+    boolean affected(int x, int y, int z, EditBounds changes) {
+        return changes.block(x + .5 - ox, y + .5 - oy, z + .5 - oz);
     }
 
     private boolean skipSection(Tracked column, int section) {
@@ -248,44 +249,56 @@ final class View extends ChannelOutboundHandlerAdapter {
         int y = column.shared.column.minimum + (section << 4);
         int z = column.worldKey.z() << 4;
         // 每个矿位中心离段中心最多 7.5 格，沿线插值只会缩小这个偏移。
-        if (incremental && !intersects(x + 8 - ox, y + 8 - oy, z + 8 - oz,
-                hx, hy, hz, 8.500001)) return true;
-        return sight.buried(x, y, z);
+        if (incremental && !bounds.section(x + 8 - ox, y + 8 - oy, z + 8 - oz)) return true;
+        if (!sight.builtIn() || indices != column.exposed || column.validated != column.border)
+            return sight.buried(x, y, z);
+        return column.buried(sight, section, x, y, z, last, sweepGeometry);
     }
 
     void tick(double x, double y, double z, String dim) {
         if (closed || !protecting || !dim.equals(dimension)) return;
-        long r = revision, stamp = geometry;
+        long r = revision, stamp = geometry, requests = retryRequests;
         boolean moved = ox != x || oy != y || oz != z;
+        boolean restart = moved || retried != requests;
         if (moved || latest == null) latest = new Eye(x, y, z);
-        review.schedule(moved, x, y, z);
+        CaveView space = caves;
+        if (space != null) space.schedule(latest);
+        review.schedule(restart, x, y, z);
         long fresh = arrivals;
         boolean added = received != fresh;
-        boolean reviewOnly = !moved && r == last && !added && pending == 0 && !search.pending();
+        boolean reviewOnly = !restart && r == last && !added && pending == 0 && !search.pending();
         if (reviewOnly && !review.pending()) return;
-        prepareSweep(moved, r, fresh, x, y, z);
+        prepareSweep(restart, r, fresh, x, y, z);
+        retried = requests;
         long start = System.nanoTime();
         if (queued == 0) queued = start;
         boolean jump =
                 moved
                         && last != -1
                         && (Math.abs(x - ox) > 5 || Math.abs(z - oz) > 5 || Math.abs(y - oy) > 5);
-        if (moved) eyeSerial++;
-        if (moved || r != last) {
+        boolean first = last == -1;
+        if (restart) eyeSerial++;
+        if (restart || r != last) {
             ox = x;
             oy = y;
             oz = z;
             last = r;
-            camera++;
+            scanEpoch++;
             again = true;
             eyeColumn = key((int) Math.floor(x) >> 4, (int) Math.floor(z) >> 4);
         }
         if (!reviewOnly) pending = 1;
-        // 传送后等地形更新，避免用起点的墙体判断终点的矿物。
         if (jump) {
             review.prioritize(Long.MIN_VALUE);
             discardSweep();
-            return;
+        }
+        if (jump || first) {
+            landing = eyeColumn;
+            landingMissing = (1 << LANDING_COUNT) - 1;
+            landingVisited = landingSlot = 0;
+        } else if (landing != Long.MIN_VALUE) {
+            if (distance(landing, eyeColumn) > 1) landing = Long.MIN_VALUE;
+            else if (added) landingSlot = 0;
         }
         var slice = plugin.budget.now(previous);
         previous = slice;
@@ -300,6 +313,7 @@ final class View extends ChannelOutboundHandlerAdapter {
         var snapshot = latest;
         try {
             if (snapshot == null) return;
+            sweepGeometry = stamp;
             sight.begin(snapshot);
             // 所有射线都从眼位格出发。眼位格本身可能是目标矿物，不能一并排除。
             int ex = (int) Math.floor(x), ey = (int) Math.floor(y), ez = (int) Math.floor(z);
@@ -307,7 +321,17 @@ final class View extends ChannelOutboundHandlerAdapter {
             sight.eyeClear =
                     eye >= 0 && plugin.shapes[eye] != null && plugin.shapes[eye].length == 0;
             boolean solid = eye >= 0 && plugin.shapes[eye] == null && mask[eye] == 0;
-            if (review.pending()) review.resume(start, allowance, solid);
+            if (review.pending()) {
+                boolean movingOnly = moved && !local && !search.hasWork();
+                review.resume(start, allowance, solid, movingOnly);
+            }
+            // 缺眼位列时，所有射线都不可能成立。仅复核旧矿，补列由 arrivals 唤醒。
+            if (eye < 0 && !columns.containsKey(eyeColumn)) {
+                if (sweep != null || skyline != null) discardSweep();
+                search.clear();
+                pending = 0;
+                return;
+            }
             if (reviewOnly) {
                 pending = 0;
                 return;
@@ -329,30 +353,28 @@ final class View extends ChannelOutboundHandlerAdapter {
         }
     }
 
-    private void prepareSweep(boolean moved, long r, long fresh, double x, double y, double z) {
+    private void prepareSweep(boolean restart, long r, long fresh, double x, double y, double z) {
         boolean added = received != fresh;
-        if (moved || added || r != last) {
+        if (restart || added || r != last) {
             nextNearby = -1;
             if (added
                     || r != last
                     || Math.floor(y) != Math.floor(oy)
                     || Math.floor(x) != Math.floor(ox)
                     || Math.floor(z) != Math.floor(oz)) refreshSkyline = true;
+            long stamp = changedAt;
             long cell = changedCell;
+            long end = changedEnd;
             incremental =
-                    !moved
+                    !restart
                             && !added
                             && pending == 0
                             && sweep == null
                             && last >= 0
                             && r == last + 1
-                            && changedAt == r
+                            && stamp == r && changedAt == r
                             && revision == r;
-            if (incremental) {
-                hx = BlockPos.getX(cell) + .5 - ox;
-                hy = BlockPos.getY(cell) + .5 - oy;
-                hz = BlockPos.getZ(cell) + .5 - oz;
-            }
+            if (incremental) bounds.set(cell, end, ox, oy, oz);
         }
         if (added) {
             received = fresh;
@@ -361,6 +383,7 @@ final class View extends ChannelOutboundHandlerAdapter {
     }
 
     private void discardSweep() {
+        landing = Long.MIN_VALUE;
         skyline = null;
         search.clear();
         search.discardHints();
@@ -414,8 +437,9 @@ final class View extends ChannelOutboundHandlerAdapter {
         review.appendTo(allow);
         if (allow.isEmpty()) return;
         var pass = allow.toArray(Hit[]::new);
-        long view = camera, enqueued = System.nanoTime();
-        ctx.executor().execute(() -> publish(pass, rev, stamp, view, snapshot, enqueued));
+        long enqueued = System.nanoTime();
+        Sight.Rule rule = sight.rule();
+        ctx.executor().execute(() -> publish(pass, rev, stamp, snapshot, rule, enqueued));
     }
 
     private void finishGrant(long ns) {
@@ -425,9 +449,17 @@ final class View extends ChannelOutboundHandlerAdapter {
         if (faceCount != 0) faceSkips.add(faceCount);
         if (grouped != 0) slabs.add(grouped);
         if (outside != 0) coneSkips.add(outside);
+        if (outsideColumns != 0) {
+            columnSkips.add(outsideColumns);
+            outsideColumns = 0;
+        }
         if (sight.rayCount != 0) rays.add(sight.rayCount);
         reused = visited = enclosed = faceCount = grouped = outside = 0;
         sight.rayCount = 0;
+        if (sight.reusedBoxes != 0) {
+            boxHits.add(sight.reusedBoxes);
+            sight.reusedBoxes = 0;
+        }
         stateReads.add(sight.reads);
         shadowSkips.add(sight.rejected);
         sight.reads = sight.rejected = 0;
@@ -477,7 +509,7 @@ final class View extends ChannelOutboundHandlerAdapter {
             int offset = cursor++;
             int index = indices[offset];
             if (sweepColumn.localPass == passId) scanEye = -1;
-            if (facesAway(sweepColumn, offset, index)) {
+            if (facesAway(sweepColumn, indices, offset, index)) {
                 faceCount++;
                 continue;
             }
@@ -487,31 +519,66 @@ final class View extends ChannelOutboundHandlerAdapter {
 
     // 仅在上一列完整扫完、眼位与边界都未变时记录否定结果。局部检查不能代表整列。
     private boolean advanceColumn() {
-        if (sweepColumn != null && scanEye == camera && sweepColumn.border == scanBorder
+        if (sweepColumn != null && scanEye == scanEpoch && sweepColumn.border == scanBorder
                 && sweepColumn.disclosed.isEmpty()) {
             sweepColumn.negativeEye = scanEye;
             sweepColumn.negativeBorder = scanBorder;
         }
         sweepColumn = null;
         indices = Column.EMPTY;
-        if (!sweep.hasNext()) {
+        Tracked column = nextColumn();
+        if (column == null) {
             sweep = null;
             pending = again ? 1 : 0;
             return false;
         }
 
-        Tracked column = sweep.next();
         cursor = 0;
         scanBorder = column.border;
-        if (column.negativeEye == camera && column.negativeBorder == scanBorder) {
+        if (column.negativeEye == scanEpoch && column.negativeBorder == scanBorder) {
             reused++;
+            return true;
+        }
+        // 忽略高度后，即使整列中最靠近开口的矿位也不相交，便不用构建露出面。
+        if (incremental && !bounds.column((column.worldKey.x() << 4) + 8 - ox,
+                (column.worldKey.z() << 4) + 8 - oz)) {
+            outsideColumns++;
             return true;
         }
         sweepColumn = column;
         boolean partial = incremental || column.localPass == passId || !column.disclosed.isEmpty();
-        scanEye = partial ? -1 : camera;
+        scanEye = partial ? -1 : scanEpoch;
         indices = exposed(column);
         return true;
+    }
+
+    // 只调整完整遍历的顺序。迟到的列等 arrivals 唤醒，缺列本身不会启动下一轮。
+    // missing 跨轮记录尚未送达的落点列，visited 仅对当前遍历去重。
+    private Tracked nextColumn() {
+        if (landing == Long.MIN_VALUE || landingSlot == LANDING_COUNT && landingVisited == 0)
+            return sweep.hasNext() ? sweep.next() : null;
+        int x = (int) (landing >> 32), z = columnZ(landing);
+        int side = LANDING_OFFSETS.length;
+        while (landingSlot < LANDING_COUNT) {
+            int slot = landingSlot++;
+            int dx = LANDING_OFFSETS[slot % side], dz = LANDING_OFFSETS[slot / side];
+            int bit = 1 << ((dz + 2) * side + dx + 2);
+            if ((landingMissing & bit) == 0) continue;
+            Tracked c = columns.get(key(x + dx, z + dz));
+            if (c == null) continue;
+            landingMissing &= ~bit;
+            landingVisited |= bit;
+            return c;
+        }
+        while (sweep.hasNext()) {
+            Tracked c = sweep.next();
+            int dx = c.worldKey.x() - x, dz = c.worldKey.z() - z;
+            if (Math.abs(dx) > 2 || Math.abs(dz) > 2
+                    || (landingVisited & (1 << ((dz + 2) * side + dx + 2))) == 0) return c;
+        }
+        landingVisited = 0;
+        if (landingMissing == 0) landing = Long.MIN_VALUE;
+        return null;
     }
 
     // 同段至少三个候选才值得做整段剔除。索引有序，只在进入这一段时尝试一次。
@@ -528,9 +595,9 @@ final class View extends ChannelOutboundHandlerAdapter {
         return true;
     }
 
-    private boolean facesAway(Tracked column, int offset, int index) {
+    private boolean facesAway(Tracked column, int[] candidates, int offset, int index) {
         // 旧游标和新露出面不能混用。失效时交给 check 重新检查六邻居。
-        if (indices != column.exposed || column.validated != column.border
+        if (candidates != column.exposed || column.validated != column.border
                 || column.disclosed.contains(index)) return false;
         int x = column.blockX(index), y = column.blockY(index), z = column.blockZ(index);
         int toward = (ox < x ? OreSurface.WEST : ox > x + 1 ? OreSurface.EAST : 0)
@@ -584,7 +651,9 @@ final class View extends ChannelOutboundHandlerAdapter {
                     int blockY = column.blockY(index);
                     if (blockY > y + NEAR_RADIUS) break;
                     if (Math.abs(blockY - y) <= NEAR_RADIUS) {
-                        if (picking) {
+                        if (sight.builtIn() && facesAway(column, candidates, offset, index)) {
+                            faceCount++;
+                        } else if (picking) {
                             double sx = column.blockX(index) + .5 - ox;
                             double sy = blockY + .5 - oy;
                             double sz = column.blockZ(index) + .5 - oz;
@@ -631,7 +700,7 @@ final class View extends ChannelOutboundHandlerAdapter {
         }
         int x = c.blockX(i), y = c.blockY(i), z = c.blockZ(i);
         // 有效表面已检查过六邻居。开口提示和过期游标仍需重新检查。
-        if (incremental && !affected(x, y, z, hx, hy, hz)) {
+        if (incremental && !affected(x, y, z, bounds)) {
             outside++;
             return;
         }
@@ -644,26 +713,45 @@ final class View extends ChannelOutboundHandlerAdapter {
         visited++;
         if (sight.visible(x, y, z)) {
             if (c == sweepColumn) scanEye = -1;
-            allow.add(new Hit(c, i, new BlockPos(x, y, z), id, false));
+            allow.add(new Hit(c, i, new BlockPos(x, y, z), id, false, null, Publication.NO_WALL));
         }
     }
 
-    private void publish(Hit[] list, long rev, long stamp, long view, Eye ticket, long enqueued) {
+    private void publish(
+            Hit[] list, long rev, long stamp, Eye ticket, Sight.Rule rule, long enqueued) {
         long delay = System.nanoTime() - enqueued;
         writes.increment();
         queueNs.add(delay);
         maxQueue.accumulate(delay);
-        if (closed || revision != rev || geometry != stamp || camera != view || ticket != latest) {
+        Eye current = latest;
+        // 规则切换的失效通知可能还在本批之后排队。
+        boolean changed = revision != rev || geometry != stamp || plugin.rules.current() != rule;
+        if (closed || changed || ticket != current) {
             stale.increment();
-            if (!closed) {
-                // 只重试位置，不继承旧的公开许可。
-                invalidateSight(Long.MIN_VALUE);
-                for (Hit h : list) prioritize(key(h.pos().getX() >> 4, h.pos().getZ() >> 4));
-                revision++;
+            if (closed) return;
+            int retryFrom = 0;
+            if (!changed && rule instanceof RayKernel) {
+                int confirmed = Publication.confirmedHides(list, current);
+                if (confirmed > 0) {
+                    Publication.send(this, list, confirmed, current, rule);
+                    if (closed) return;
+                    if (latest == current) retryFrom = confirmed;
+                }
             }
+            if (retryFrom == list.length) return;
+            for (int i = retryFrom; i < list.length; i++) {
+                BlockPos pos = list[i].pos();
+                prioritize(key(pos.getX() >> 4, pos.getZ() >> 4));
+            }
+            retryRequests++;
             return;
         }
-        Publication.send(this, list);
+        Publication.send(this, list, list.length, ticket, rule);
+        // 玩家线程可能在批次提交过程中已经按旧公开集合完成了新眼位的检查。
+        if (!closed && ticket != latest) {
+            stale.increment();
+            retryRequests++;
+        }
     }
 
     void rulesChanged() {

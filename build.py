@@ -106,7 +106,7 @@ def dependencies(root, version):
 
 def networks(work, servers, entry):
     profiles = {}
-    for version in [*PAPER, "26.3"]:
+    for version in servers:
         protocol, jars = dependencies(servers[version], version)
         print(f"{version} / {protocol}", flush=True)
         stage = work / version
@@ -119,6 +119,8 @@ def networks(work, servers, entry):
                  for p in sorted(classes.rglob("*.class"))}
         # Only merge patch releases when their compiled adapters actually match.
         tested = "Purpur-2655,Canvas-1014,Paper-249,Folia-6" if joint else f"Paper-{PAPER[version]}"
+        if joint and len(servers) == 1:
+            tested = "Purpur-2655,Canvas-1014"
         previous, gen, builds = profiles.setdefault(protocol, (files, joint, []))
         if previous != files or gen != joint:
             raise ValueError(f"Incompatible adapters for protocol {protocol}: {version}")
@@ -139,7 +141,8 @@ def universal(servers, output):
         work = Path(tmp)
         for folder in ("entry", "single"):
             shutil.copytree(here / folder, work / folder)
-        _, oldest = dependencies(servers["1.20.6"], "1.20.6")
+        first = "1.20.6" if "1.20.6" in servers else "26.3"
+        _, oldest = dependencies(servers[first], first)
         entry = compile_java(work, "entry", oldest, 21)
         agent = compile_java(work, "single", [], 21)
         _, newest = dependencies(servers["26.3"], "26.3")
@@ -167,6 +170,8 @@ def universal(servers, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("servers", type=Path, help="parent of one initialized server per version")
+    parser.add_argument("--lab-26", action="store_true", help="use one initialized 26.3 server directory directly")
     args = parser.parse_args()
-    universal({v: args.servers.resolve() / v for v in [*PAPER, "26.3"]},
-              here / "out/SummerAntiXray.jar")
+    servers = {"26.3": args.servers.resolve()} if args.lab_26 else {
+        v: args.servers.resolve() / v for v in [*PAPER, "26.3"]}
+    universal(servers, here / "out/SummerAntiXray.jar")

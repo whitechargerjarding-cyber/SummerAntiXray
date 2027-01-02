@@ -4,6 +4,7 @@ import static town.summer.sax.ProjectionStats.reviews;
 import static town.summer.sax.View.key;
 
 import it.unimi.dsi.fastutil.ints.IntIterator;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 
 import net.minecraft.core.BlockPos;
 
@@ -16,23 +17,25 @@ import java.util.Iterator;
 final class VisibilityReview {
     private final View view;
     private final ArrayList<Hit> hide = new ArrayList<>();
+    private final LongArrayList gaps = new LongArrayList(0);
     private Iterator<Tracked> cursor;
     private IntIterator members;
     private Tracked current;
     private long reviewStamp;
     // Event loop writes the coordinate before the counter. If several
     // obstructions coalesce, the review must cover the whole public set.
-    private volatile long editAt = -1, editCell, obstructions;
+    private volatile long editAt = -1, editCell, editEnd, obstructions;
+    private final EditBounds bounds = new EditBounds();
 
-    void invalidate(long cell) {
+    void invalidate(long cell, long end) {
         editAt = -1;
         editCell = cell;
+        editEnd = end;
         editAt = obstructions + 1;
         obstructions++;
     }
 
     private boolean localReview;
-    private double rx, ry, rz;
     private boolean reviewDue;
     // Only a scheduling hint. Never retain the column or a past visibility result.
     private long lastOpeningHit = Long.MIN_VALUE, reviewedHit = Long.MIN_VALUE;
@@ -52,21 +55,19 @@ final class VisibilityReview {
     void schedule(boolean moved, double x, double y, double z) {
         long damage = obstructions;
         if (moved || damage != reviewStamp) {
-            // Only a single edit and an unchanged eye can certify an unaffected ray.
+            // 仅复用眼位不动时的同一批变更。跨包、重发和卸载仍复核全部公开矿物。
+            long stamp = editAt;
             long cell = editCell;
+            long end = editEnd;
             localReview =
                     !reviewDue
                             && cursor == null
                             && !moved
                             && damage == reviewStamp + 1
                             && cell != Long.MIN_VALUE
-                            && editAt == damage
+                            && stamp == damage && editAt == damage
                             && obstructions == damage;
-            if (localReview) {
-                rx = BlockPos.getX(cell) + .5 - x;
-                ry = BlockPos.getY(cell) + .5 - y;
-                rz = BlockPos.getZ(cell) + .5 - z;
-            }
+            if (localReview) bounds.set(cell, end, x, y, z);
             reviewStamp = damage;
             if (!view.active.isEmpty()) reviewDue = true;
         }
@@ -74,14 +75,18 @@ final class VisibilityReview {
 
     void appendTo(ArrayList<Hit> batch) {
         if (hide.isEmpty()) return;
-        batch.addAll(hide);
+        // 常见的单格重藏不必通过 addAll 再分配一个临时数组。
+        for (int i = 0; i < hide.size(); i++) batch.add(hide.get(i));
         hide.clear();
     }
 
     // Finish a cursor even if the player keeps moving. One more pass then
     // covers the latest eye, including the prefix checked before that move.
-    void resume(long start, long allowance, boolean solid) {
-        long limit = start + allowance / 3;
+    void resume(long start, long allowance, boolean solid, boolean movingOnly) {
+        // 眼位准备计入预算。移动时新旧视线共用剩余时间，有近处开口时优先恢复新矿。
+        long now = System.nanoTime();
+        long remaining = allowance - (now - start);
+        long limit = now + Math.max(0, remaining) / (movingOnly ? 2 : 3);
         if (cursor == null) {
             cursor = view.active.iterator();
             reviewDue = false;
@@ -122,11 +127,23 @@ final class VisibilityReview {
     }
 
     private void reviewOne(Tracked c, int i, int x, int y, int z, boolean solid) {
-        if (localReview && !view.affected(x, y, z, rx, ry, rz)) return;
+        if (localReview && !view.affected(x, y, z, bounds)) return;
         int id = c.get(i);
         if (id < 0 || view.mask[id] == 0) return;
         reviews.increment();
-        if (solid || view.sight.sealed(x, y, z) || !view.sight.visible(x, y, z))
-            hide.add(new Hit(c, i, new BlockPos(x, y, z), id, true));
+        gaps.clear();
+        if (solid || view.sight.obstructed(x, y, z, gaps)) {
+            // 保存本时间片内确实命中的实心格。它只是候选挡墙，不代表新眼位也被挡。
+            Sight sight = view.sight;
+            long wall = Publication.NO_WALL;
+            if (!solid && sight.builtIn() && sight.blocker && gaps.isEmpty()) {
+                wall = BlockPos.asLong(
+                        (int) Math.floor(sight.ox + sight.bx),
+                        (int) Math.floor(sight.oy + sight.by),
+                        (int) Math.floor(sight.oz + sight.bz));
+            }
+            hide.add(new Hit(c, i, new BlockPos(x, y, z), id, true,
+                    gaps.isEmpty() ? null : gaps.toLongArray(), wall));
+        }
     }
 }

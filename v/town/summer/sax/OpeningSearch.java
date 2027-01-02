@@ -73,6 +73,14 @@ final class OpeningSearch {
         return hole != NONE;
     }
 
+    // 复核分配时间时，刚收到、尚未被 take 取走的开口也要留出搜索时间。
+    boolean hasWork() {
+        if (pending()) return true;
+        for (int i = 0; i < holes.length(); i++)
+            if (holes.get(i) != NONE) return true;
+        return false;
+    }
+
     void clear() {
         hole = NONE;
     }

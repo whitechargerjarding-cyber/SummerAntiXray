@@ -8,7 +8,23 @@ import java.util.Arrays;
  * 按高度排序的候选矿位。每个位置的六位标志只描述本列内可以看向的面。
  * 列外邻居取决于玩家实际收到的区块，因此只在连接自己的视图中过滤。
  */
-record OreSurface(int[] positions, byte[] faces) {
+final class OreSurface {
+    final int[] positions;
+    final byte[] faces;
+    private volatile int[] bounds;
+
+    private OreSurface(int[] positions, byte[] faces) {
+        this.positions = positions;
+        this.faces = faces;
+    }
+
+    // 近处和刚被修改的候选往往无需整段剔除。共享结果一经发布就不再修改。
+    int bounds(int section) {
+        var current = bounds;
+        if (current == null) bounds = current = SectionOcclusion.bounds(positions);
+        return current[section];
+    }
+
     static final OreSurface EMPTY = new OreSurface(Column.EMPTY, new byte[0]);
     static final int WEST = 1, EAST = 2, DOWN = 4, UP = 8, NORTH = 16, SOUTH = 32;
     static final int ALL_SIDES = WEST | EAST | NORTH | SOUTH;
@@ -40,7 +56,7 @@ record OreSurface(int[] positions, byte[] faces) {
         return result.freeze();
     }
 
-    private static int openFaces(Column c, Object[] shapes, Int2IntOpenHashMap edits, int i) {
+    private static int openFaces(Column c, Object[] shapes, Int2IntOpenHashMap[] edits, int i) {
         int bits = 0;
         if ((i & 15) == 0 || shapes[c.state(i - 1, edits)] != null) bits |= WEST;
         if ((i & 15) == 15 || shapes[c.state(i + 1, edits)] != null) bits |= EAST;

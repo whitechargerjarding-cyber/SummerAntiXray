@@ -3,6 +3,8 @@ package town.summer.sax;
 import static town.summer.sax.SummerAntiXray.PASS;
 import static town.summer.sax.View.key;
 
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+
 import net.minecraft.world.phys.AABB;
 
 /**
@@ -12,6 +14,7 @@ public final class Sight {
     private final View view;
     private final SummerAntiXray plugin;
     private final boolean track;
+    private LongArrayList reviewGaps;
 
     Sight(View view, boolean track) {
         this.view = view;
@@ -26,7 +29,7 @@ public final class Sight {
         ox = e.x();
         oy = e.y();
         oz = e.z();
-        blocker = previousBlocker = eyeClear = false;
+        blocker = previousBlocker = eyeClear = missing = false;
     }
 
     // Four-by-four direct cache scoped to one scheduler grant. A tag is mandatory
@@ -36,7 +39,7 @@ public final class Sight {
     Tracked cached;
     private long cachedKey;
     boolean eyeClear;
-    int reads, rayCount;
+    int reads, rayCount, reusedBoxes;
     public int rejected;
 
     int get(int x, int y, int z) {
@@ -57,6 +60,7 @@ public final class Sight {
         if (c == null) {
             if (track) view.invalidateNegative();
             else missing = true;
+            if (reviewGaps != null && !reviewGaps.contains(k)) reviewGaps.add(k);
             return -1;
         }
         int index = c.index(x, y, z);
@@ -68,6 +72,16 @@ public final class Sight {
     public boolean opaque(int x, int y, int z) {
         int id = get(x, y, z);
         return id < 0 || plugin.shapes[id] == null;
+    }
+
+    // 仅在复核已公开矿位时收集实际缺失的列。普通扫描和诊断不保留经过的路径。
+    boolean obstructed(int x, int y, int z, LongArrayList gaps) {
+        reviewGaps = gaps;
+        try {
+            return sealed(x, y, z) || !visible(x, y, z);
+        } finally {
+            reviewGaps = null;
+        }
     }
 
     boolean sealed(int x, int y, int z) {
@@ -96,7 +110,29 @@ public final class Sight {
     }
 
     boolean visible(int x, int y, int z) {
+        if (track && reviewGaps == null && builtIn() && pathBlocked(x, y, z)) {
+            rejected++;
+            return false;
+        }
         return evaluate(x, y, z, false);
+    }
+
+    // 眼位到整块矿石的线段在比例 t 处落入边长 t 的立方体。
+    // 中点未挡住时再查靠近矿石的岩壁。任一截面全部实心即可否决，边界向外取整。
+    private boolean pathBlocked(int x, int y, int z) {
+        double dx = x + .5 - ox, dy = y + .5 - oy, dz = z + .5 - oz;
+        // 近处直接走原射线，同时保证两个截面都不碰目标格。
+        if (dx * dx + dy * dy + dz * dz < 12 * 12) return false;
+        return solidBox(ox + dx * .5, oy + dy * .5, oz + dz * .5, .2500001)
+                || solidBox(ox + dx * .75, oy + dy * .75, oz + dz * .75, .3750001);
+    }
+
+    Rule rule() {
+        return rule;
+    }
+
+    boolean builtIn() {
+        return rule instanceof RayKernel;
     }
 
     boolean buried(int x, int y, int z) {
@@ -117,6 +153,12 @@ public final class Sight {
         return d == 0 ? Double.POSITIVE_INFINITY : ((d < 0 ? b : b + 1) - s) / d;
     }
 
+    private boolean otherBlock(int x, int y, int z, double a, double b, double c) {
+        return Math.abs(x + .5 - ox - a) > .5
+                || Math.abs(y + .5 - oy - b) > .5
+                || Math.abs(z + .5 - oz - c) > .5;
+    }
+
     // Segment vs shrunken unit box, via the three slab axes and three
     // segment cross axes. A cached full block can only veto, never disclose.
     private static boolean crosses(double x, double y, double z, double a, double b, double c) {
@@ -131,13 +173,10 @@ public final class Sight {
 
     public boolean ray(int tx, int ty, int tz, double x, double y, double z, boolean center) {
         double dx = x - ox, dy = y - oy, dz = z - oz;
-        // Do not reject the target itself. A witness is valid for this eye/grant only.
-        if (blocker
-                && (centerHit
-                        || Math.abs(tx + .5 - ox - bx) > .5
-                        || Math.abs(ty + .5 - oy - by) > .5
-                        || Math.abs(tz + .5 - oz - bz) > .5)
-                && crosses(dx, dy, dz, bx, by, bz)) {
+        // 相邻射线可能交替撞上两道墙。换目标后，任意一道墙也可能是目标本身。
+        if ((blocker && otherBlock(tx, ty, tz, bx, by, bz) && crosses(dx, dy, dz, bx, by, bz))
+                || (previousBlocker && otherBlock(tx, ty, tz, px, py, pz)
+                        && crosses(dx, dy, dz, px, py, pz))) {
             rejected++;
             return false;
         }
@@ -146,7 +185,7 @@ public final class Sight {
         double nx = delta(ox, dx, a), ny = delta(oy, dy, b), nz = delta(oz, dz, c);
         double ix = Math.abs(1 / dx), iy = Math.abs(1 / dy), iz = Math.abs(1 / dz);
         // Reuse a directly indexed slice only until the ray leaves it.
-        // Edited columns stay on the overlay path. A concurrent edit fences publication.
+        // Edited sections stay on the overlay path. A concurrent edit fences publication.
         Column.Section slice = null;
         byte[] raw = null;
         int sx = 0, sy = 0, sz = 0;
@@ -172,18 +211,20 @@ public final class Sight {
                     if (id < 0) return false;
                     boxes = plugin.shapes[id];
                     slice = null;
-                    if (cached.edits == null) {
-                        Column col = cached.shared.column;
+                    Column col = cached.shared.column;
+                    int height = (b - col.minimum) >>> 4;
+                    var edits = cached.edits;
+                    if (edits == null || height >= edits.length || edits[height] == null) {
                         sx = a;
                         sy = b;
                         sz = c;
-                        slice = col.slices[(b - col.minimum) >>> 4];
+                        slice = col.slices[height];
                         raw = col.raw;
                         empty = slice.width == 0 && boxes == PASS;
                     }
                 }
                 if (boxes == null) {
-                    if (diagnostic && firstBlock == null) firstBlock = a + "," + b + "," + c;
+                    if (diagnostic && firstBlock == null) firstBlock = a + "," + b + "," + c + "（整格）";
                     if (blocker && (bx != a + .5 - ox || by != b + .5 - oy || bz != c + .5 - oz)) {
                         px = bx;
                         py = by;
@@ -212,6 +253,7 @@ public final class Sight {
                 if (n == 0 && boxes.length == 0) eyeClear = true;
                 for (AABB box : boxes)
                     if (intersects(box, ox - a, oy - b, oz - c, dx, dy, dz)) {
+                        if (diagnostic && firstBlock == null) firstBlock = a + "," + b + "," + c + "（局部形状）";
                         return false;
                     }
             }
@@ -254,9 +296,14 @@ public final class Sight {
     }
 
     public boolean solidBox(double x, double y, double z, double half) {
-        for (int b = (int) Math.floor(y - half); b <= y + half; b++)
-            for (int d = (int) Math.floor(z - half); d <= z + half; d++)
-                for (int a = (int) Math.floor(x - half); a <= x + half; a++) {
+        return solidBox((int) Math.floor(x - half), (int) Math.floor(y - half), (int) Math.floor(z - half),
+                (int) Math.floor(x + half), (int) Math.floor(y + half), (int) Math.floor(z + half));
+    }
+
+    boolean solidBox(int x0, int y0, int z0, int x1, int y1, int z1) {
+        for (int b = y0; b <= y1; b++)
+            for (int d = z0; d <= z1; d++)
+                for (int a = x0; a <= x1; a++) {
                     int id = get(a, b, d);
                     if (id < 0 || plugin.shapes[id] != null) return false;
                 }

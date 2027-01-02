@@ -10,6 +10,8 @@ final class BlockWatch {
     private long changed;
     private int input, output, total, repeats;
     private String source;
+    private int previous = -1;
+    private long transition;
 
     BlockWatch(int x, int y, int z) {
         this.x = x;
@@ -46,16 +48,22 @@ final class BlockWatch {
         if (cx == (x >> 4) && cz == (z >> 4)) {
             total = repeats = 0;
             source = null;
+            previous = -1;
         }
     }
 
     private void record(String kind, int before, int after) {
         repeats = total > 0 && after == output && after >= 0 ? repeats + 1 : 0;
+        long now = System.nanoTime();
+        if (total > 0 && after != output) {
+            previous = output;
+            transition = now;
+        }
         total++;
         source = kind;
         input = before;
         output = after;
-        changed = System.nanoTime();
+        changed = now;
     }
 
     String report() {
@@ -63,6 +71,8 @@ final class BlockWatch {
         long age = (System.nanoTime() - changed) / 1_000_000L;
         return "。最近一次 " + source + "，" + age + " ms 前，原状态=" + Block.stateById(input)
                 + "，Summer 出站=" + (output < 0 ? "未知" : Block.stateById(output))
-                + "，共 " + total + " 次，连续同状态 " + repeats + " 次。";
+                + "，共 " + total + " 次，连续同状态 " + repeats + " 次。"
+                + (previous < 0 ? "" : "上次切换前=" + Block.stateById(previous)
+                        + "，切换距今 " + (System.nanoTime() - transition) / 1_000_000L + " ms。");
     }
 }

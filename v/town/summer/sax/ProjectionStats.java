@@ -8,6 +8,7 @@ final class ProjectionStats {
     private ProjectionStats() {}
 
     // 整列共享、编码和原包替换。
+    static final LongAdder concurrentBuilds = new LongAdder();
     static final LongAdder builds = new LongAdder();
     static final LongAdder hits = new LongAdder();
     static final LongAdder skipped = new LongAdder();
@@ -25,8 +26,10 @@ final class ProjectionStats {
     static final LongAdder reusedColumns = new LongAdder();
     static final LongAdder visits = new LongAdder();
     static final LongAdder blocked = new LongAdder();
+    static final LongAdder boxHits = new LongAdder();
     static final LongAdder slabs = new LongAdder();
     static final LongAdder faceSkips = new LongAdder();
+    static final LongAdder columnSkips = new LongAdder();
     static final LongAdder coneSkips = new LongAdder();
     static final LongAdder shadowSkips = new LongAdder();
     static final LongAdder stateReads = new LongAdder();
@@ -72,6 +75,7 @@ final class ProjectionStats {
                 + " writes=" + writes + " queueNs=" + queueNs + " maxQueue=" + maxQueue
                 + " over=" + budget.over + " deferred=" + budget.deferred
                 + " peakBudget=" + budget.maxSpent + " maxWait=" + maxWait
-                + " prepares=" + prepares + " pending=" + pending;
+                + " prepares=" + prepares + " pending=" + pending + " boxHits=" + boxHits
+                + " concurrentBuilds=" + concurrentBuilds + " columnSkips=" + columnSkips;
     }
 }

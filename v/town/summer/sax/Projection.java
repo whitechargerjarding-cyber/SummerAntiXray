@@ -59,11 +59,14 @@ final class Projection {
         if (!owner.protecting && !owner.dimension.isEmpty()) return packet;
 
         if (packet instanceof ClientboundLevelChunkWithLightPacket p) return chunk(owner, p);
+        if (owner.caves != null && packet instanceof ClientboundLightUpdatePacket light)
+            owner.plugin.cavePackets.update(owner, light);
         if (packet instanceof ClientboundBlockUpdatePacket p) return new Delta(owner, owner.mask).project(p);
         if (packet instanceof ClientboundSectionBlocksUpdatePacket p) return new Delta(owner, owner.mask).project(p);
         if (packet instanceof ClientboundForgetLevelChunkPacket p) {
             owner.forget(p.pos().x(), p.pos().z());
-        } else if (packet instanceof ClientboundPlayerPositionPacket) {
+        } else if (packet instanceof ClientboundPlayerPositionPacket position) {
+            if (owner.caves != null) owner.caves.teleport(owner.plugin.cavePackets.destination(position));
             // 先阻止传送前的结果发布，下一次玩家回调再决定是否重算。
             owner.latest = null;
         } else if (packet instanceof ClientboundLevelEventPacket p && p.getType() == 2001) {
@@ -83,6 +86,8 @@ final class Projection {
     }
 
     private static void enterWorld(View owner, CommonPlayerSpawnInfo spawn, boolean respawn) {
+        // 回到同名世界也不能沿用切换前的异步诊断。
+        owner.worldEpoch++;
         String dimension = Compatibility.dimensionId(spawn.dimension());
         var type = spawn.dimensionType().value();
         int sections = type.height() >>> 4;
@@ -90,6 +95,7 @@ final class Projection {
         if (respawn && owner.dimension.equals(dimension)
                 && owner.sectionCount == sections && owner.low == type.minY()) {
             owner.latest = null;
+            if (owner.caves != null) owner.caves.teleport(null);
             owner.invalidateSight(Long.MIN_VALUE);
             owner.revision++;
             return;
@@ -100,6 +106,8 @@ final class Projection {
         owner.mask = owner.plugin.ores.mask(dimension);
         owner.dimension = dimension;
         owner.protecting = owner.plugin.protects(dimension);
+        if (owner.protecting && owner.plugin.cavePackets != null && dimension.equals("minecraft:overworld"))
+            owner.caves = new CaveView(owner);
     }
 
     private static ClientboundLevelChunkWithLightPacket chunk(
@@ -117,12 +125,19 @@ final class Projection {
         // 先安装新列。重发时必须在新地形上复核，不能沿用旧墙体的通视结果。
         var previous = owner.columns.put(position, next);
         owner.adjacent(x, z);
-        byte[] payload = shared.column.masked;
+        CaveView caves = owner.caves;
+        if (previous != null && caves != null) caves.forget(previous);
         if (previous != null) {
             owner.active.remove(previous);
-            payload = recheckVisible(owner, previous, next);
-            owner.plugin.release(previous.worldKey, previous.shared);
+            try {
+                recheckVisible(owner, previous, next);
+            } finally {
+                // 旧列已从连接移除。即使复核失败，断开连接时也只会释放新列。
+                owner.plugin.release(previous.worldKey, previous.shared);
+            }
         }
+        var air = caves == null ? null : caves.install(next, packet);
+        byte[] payload = shared.column.project(owner.mask, next.disclosed, air);
         if (distance(position, owner.eyeColumn) <= 1) owner.prioritize(position);
         if (previous == null) {
             // 未收到的列按遮挡处理。新列到达只会打开新视线，已有通视仍然有效。
@@ -146,11 +161,11 @@ final class Projection {
         return packet;
     }
 
-    private static byte[] recheckVisible(View owner, Tracked previous, Tracked next) {
+    private static void recheckVisible(View owner, Tracked previous, Tracked next) {
         var eye = owner.latest;
         Column column = next.shared.column;
         if (eye == null || previous.disclosed.isEmpty()
-                || previous.shared.column.minimum != column.minimum) return column.masked;
+                || previous.shared.column.minimum != column.minimum) return;
 
         var proof = new Sight(owner, false);
         proof.begin(eye);
@@ -164,10 +179,10 @@ final class Projection {
         }
         stateReads.add(proof.reads);
         rays.add(proof.rayCount);
-        if (visible.isEmpty() || eye != owner.latest) return column.masked;
+        if (visible.isEmpty() || eye != owner.latest || proof.rule() != owner.plugin.rules.current())
+            return;
         owner.replace(next, visible);
         retained.add(visible.size());
-        return column.withVisible(owner.mask, visible);
     }
 
     private static ClientboundLevelChunkWithLightPacket copyChunk(

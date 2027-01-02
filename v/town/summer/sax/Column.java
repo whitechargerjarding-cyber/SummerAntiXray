@@ -6,6 +6,8 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
 import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.function.Supplier;
 
 /** Reads packed values on demand without expanding ordinary sections. */
 final class Column {
@@ -20,6 +22,12 @@ final class Column {
     final int[] ores;
     final int minimum;
     static final int[] EMPTY = new int[0];
+    // 洞穴整列通常有八个需要编码的段。短列不额外查表。
+    private static final int RECHECK_AFTER = 4;
+
+    boolean matches(byte[] bytes, int min, int count, int[] records) {
+        return hosts == records && minimum == min && slices.length == count && Arrays.equals(raw, bytes);
+    }
 
     static int read(ByteBuffer in) {
         int result = 0;
@@ -43,7 +51,9 @@ final class Column {
         final int width, per, start;
         final int[] ids;
         final boolean check;
-        int maskStart, maskEnd;
+        int maskStart, maskEnd, headerBytes;
+        volatile long[] airGroups;
+        volatile short[] rockRows;
 
         Section(ByteBuffer in, int count, int localMax, int[] mask) {
             width = in.get() & 255;
@@ -128,38 +138,80 @@ final class Column {
     private static final ThreadLocal<Scratch> TEMP = ThreadLocal.withInitial(Scratch::new);
     final int[] hosts;
 
+    private final boolean measure;
+
     Column(byte[] bytes, int min, int[] mask, int[] hosts, int sectionCount) {
+        this(bytes, min, mask, hosts, sectionCount, true);
+    }
+
+    Column(byte[] bytes, int min, int[] mask, int[] hosts, int sectionCount, boolean measure) {
+        this(bytes, min, mask, hosts, sectionCount, measure, null);
+    }
+
+    // 只复用整列的公共隐藏结果。重发时的玩家公开状态仍由 Projection 逐连接复核。
+    Column(byte[] bytes, int min, int[] mask, int[] hosts, int sectionCount,
+            boolean measure, Supplier<Column> completed) {
+        this.measure = measure;
         if (sectionCount < 1 || sectionCount > 64) throw new IllegalArgumentException("height");
         this.hosts = hosts;
         raw = bytes;
         minimum = min;
         ByteBuffer input = ByteBuffer.wrap(bytes);
-        slices = new Section[sectionCount];
+        Section[] decoded = new Section[sectionCount];
+        int encoded = 0;
+        Column ready = null;
         IntArrayList positions = IntArrayList.wrap(TEMP.get().positions, 0);
         ByteArrayOutputStream out = null;
         int last = 0, n = 0;
         while (n < sectionCount) {
+            int header = input.position();
             ChunkLayout.skipCounters(input);
             int from = input.position();
-            Section sec = slices[n] = new Section(input, 4096, 8, mask);
+            Section sec = decoded[n] = new Section(input, 4096, 8, mask);
+            sec.headerBytes = from - header;
             if (sec.check && (sec.ids != null || containsTarget(sec, mask))) {
-                ProjectionStats.scanned.increment();
+                encoded++;
+                if (completed != null && encoded == RECHECK_AFTER + 1) {
+                    ready = matching(completed, sectionCount);
+                    if (ready != null) break;
+                }
+                if (measure) ProjectionStats.scanned.increment();
                 if (out == null) out = output(bytes.length);
                 out.write(bytes, last, from - last);
                 sec.maskStart = out.size();
                 encode(sec, n, mask, positions, out, null);
                 sec.maskEnd = out.size();
                 last = input.position();
-            } else ProjectionStats.skipped.increment();
+            } else {
+                if (measure) ProjectionStats.skipped.increment();
+                sec.maskStart = from + (out == null ? 0 : out.size() - last);
+                sec.maskEnd = sec.maskStart + input.position() - from;
+            }
             skipBiomes(input);
             n++;
         }
-        ChunkLayout.checkTail(input);
+        if (ready == null) {
+            ChunkLayout.checkTail(input);
+            // 另一条连接可能刚编完。复制整列和矿位数组前，再核对一次完整快照。
+            if (completed != null && encoded > RECHECK_AFTER) ready = matching(completed, sectionCount);
+        }
+        if (ready != null) {
+            slices = ready.slices;
+            ores = ready.ores;
+            masked = ready.masked;
+            return;
+        }
+        slices = decoded;
         ores = positions.isEmpty() ? EMPTY : positions.toIntArray();
         if (out != null) {
             out.write(bytes, last, bytes.length - last);
             masked = out.toByteArray();
         } else masked = raw;
+    }
+
+    private Column matching(Supplier<Column> completed, int sectionCount) {
+        Column candidate = completed.get();
+        return candidate != null && candidate.matches(raw, minimum, sectionCount, hosts) ? candidate : null;
     }
 
     private boolean containsTarget(Section sec, int[] mask) {
@@ -169,8 +221,16 @@ final class Column {
 
     // Same-connection resend only. Reuse all unchanged encoded slices verbatim.
     byte[] withVisible(int[] mask, it.unimi.dsi.fastutil.ints.IntSet visible) {
-        if (visible.isEmpty()) return masked;
+        return project(mask, visible, null);
+    }
+
+    byte[] project(int[] mask, it.unimi.dsi.fastutil.ints.IntSet visible, BitSet[] caves) {
         long select = 0;
+        if (caves != null) {
+            for (int i = 0; i < caves.length; i++)
+                if (caves[i] != null && !caves[i].isEmpty()) select |= 1L << i;
+        }
+        if (select == 0 && visible.isEmpty()) return masked;
         for (var it = visible.iterator(); it.hasNext(); ) select |= 1L << (it.nextInt() >>> 12);
         ByteArrayOutputStream out = output(masked.length);
         int last = 0;
@@ -179,8 +239,22 @@ final class Column {
             select &= select - 1;
             Section sec = slices[n];
             if (sec.maskEnd == 0) throw new IllegalStateException("missing projected section");
-            out.write(masked, last, sec.maskStart - last);
-            encode(sec, n, mask, null, out, visible);
+            BitSet fill = caves == null || n >= caves.length ? null : caves[n];
+            if (fill == null || fill.isEmpty()) {
+                out.write(masked, last, sec.maskStart - last);
+                encode(sec, n, mask, null, out, visible);
+            } else {
+                // 只改非空气计数。后续的流体计数、生物群系和未改段保持原始字节。
+                int head = sec.maskStart - sec.headerBytes;
+                out.write(masked, last, head - last);
+                int count = (masked[head] & 255) << 8 | (masked[head + 1] & 255);
+                count += fill.cardinality();
+                if (count > 4096) throw new IllegalArgumentException("cave section count");
+                out.write(count >>> 8);
+                out.write(count);
+                out.write(masked, head + 2, sec.headerBytes - 2);
+                encode(sec, n, mask, null, out, visible, fill);
+            }
             last = sec.maskEnd;
         }
         out.write(masked, last, masked.length - last);
@@ -188,6 +262,18 @@ final class Column {
     }
 
     private static final ThreadLocal<int[]> PAIRS = ThreadLocal.withInitial(() -> new int[256]);
+
+    private static final int ORDINARY_PAIR = 1 << 8;
+
+    // 仅当四对方块都已映射且不含矿时整组写入。合法的 0xffffffff 也安全回退到逐对路径。
+    private static int mappedPairs(int word, int[] table) {
+        int a = table[word >>> 24];
+        int b = table[(word >>> 16) & 255];
+        int c = table[(word >>> 8) & 255];
+        int d = table[word & 255];
+        if ((a & b & c & d & ORDINARY_PAIR) == 0) return -1;
+        return (a << 24) | ((b & 255) << 16) | ((c & 255) << 8) | (d & 255);
+    }
 
     // Four-bit sections dominate normal caves. Translate two slots at once,
     // in logical order from the low end of each big-endian word. Cached pairs
@@ -212,16 +298,16 @@ final class Column {
                         : Integer.MAX_VALUE;
         for (int j = 0; j < 2048; j++) {
             int offset = j ^ 7, index = base + (j << 1);
-            // A zero word represents sixteen copies of palette slot 0. Skip it only
-            // after the ordinary pair is mapped and no positional host falls in it.
-            if ((j & 7) == 0
-                    && table[0] != 0
-                    && (table[0] & 1536) == 0
-                    && next >= index + 16
-                    && (long) WORD.get(raw, sec.start + j) == 0L) {
-                WORD.set(packed, j, (table[0] & 255) * 0x0101010101010101L);
-                j += 7;
-                continue;
+            // 普通格按整字翻译。天然背景和目标矿位仍按坐标顺序处理。
+            if ((j & 7) == 0 && next >= index + 16) {
+                long word = (long) WORD.get(raw, sec.start + j);
+                int lo = mappedPairs((int) word, table);
+                int hi = lo == -1 ? -1 : mappedPairs((int) (word >>> 32), table);
+                if (hi != -1) {
+                    WORD.set(packed, j, ((long) hi << 32) | (lo & 0xffffffffL));
+                    j += 7;
+                    continue;
+                }
             }
             int key = raw[sec.start + offset] & 255;
             boolean positional = next <= index + 1;
@@ -232,7 +318,7 @@ final class Column {
                 if ((mapped & 1024) != 0) pos.add(index + 1);
                 continue;
             }
-            int pair = 0, flags = 256;
+            int pair = 0, flags = 0;
             for (int part = 0; part < 2; part++) {
                 int id = sec.ids[(key >>> (part * 4)) & 15];
                 int cover = mask[id];
@@ -255,7 +341,10 @@ final class Column {
                 }
                 pair |= slot << (4 * part);
             }
-            if (!positional && (pos != null || flags == 256)) table[key] = pair | flags;
+            if (!positional) {
+                if (flags == 0) table[key] = pair | ORDINARY_PAIR;
+                else if (pos != null) table[key] = pair | flags;
+            }
             packed[offset] = (byte) pair;
         }
         if (size == 1) {
@@ -279,11 +368,16 @@ final class Column {
             IntArrayList pos,
             ByteArrayOutputStream out,
             it.unimi.dsi.fastutil.ints.IntSet visible) {
+        encode(sec, section, mask, pos, out, visible, null);
+    }
+
+    private void encode(Section sec, int section, int[] mask, IntArrayList pos,
+            ByteArrayOutputStream out, it.unimi.dsi.fastutil.ints.IntSet visible, BitSet fill) {
         long started = System.nanoTime();
-        if (sec.width == 4) {
+        if (fill == null && sec.width == 4) {
             int n = pos == null ? 0 : pos.size();
             if (compact(sec, section, mask, pos, out, visible)) {
-                ProjectionStats.encodeNs.add(System.nanoTime() - started);
+                if (measure) ProjectionStats.encodeNs.add(System.nanoTime() - started);
                 return;
             }
             // Per-position hosts grew the palette beyond sixteen entries.
@@ -311,7 +405,7 @@ final class Column {
                 left = sec.per;
                 // The most common stone and air words use local palette slot zero.
                 // A positional target is never in remap, even on selective resend.
-                if (input == 0 && remap != null && remap[0] != 0) {
+                if (fill == null && input == 0 && remap != null && remap[0] != 0) {
                     int end = Math.min(4096, i + left);
                     Arrays.fill(values, i, end, remap[0] - 1);
                     i = end - 1;
@@ -322,13 +416,18 @@ final class Column {
             int key = (int) (input & field);
             input >>>= sec.width;
             left--;
-            if (remap != null && remap[key] != 0) {
+            boolean filled = fill != null && fill.get(i);
+            if (!filled && remap != null && remap[key] != 0) {
                 values[i] = remap[key] - 1;
                 continue;
             }
             int id = sec.ids == null ? key : sec.ids[key];
 
             int index = section * 4096 + i;
+            if (filled) {
+                if (!CaveMask.air(id)) throw new IllegalStateException("non-air cave mask");
+                id = CaveMask.filler(minimum + section * 16);
+            }
             int cover = mask[id];
             boolean target = cover != 0;
             if (target) {
@@ -349,14 +448,14 @@ final class Column {
                 if (ids != null) ids.put(id, slot);
             }
             // Every target requires its own position, host and disclosure check.
-            if (remap != null && !target) remap[key] = slot + 1;
+            if (remap != null && !target && !filled) remap[key] = slot + 1;
             values[i] = slot;
         }
         if (size == 1) {
             out.write(0);
             put(out, order[0]);
             ChunkLayout.writeLength(out, 0);
-            ProjectionStats.encodeNs.add(System.nanoTime() - started);
+            if (measure) ProjectionStats.encodeNs.add(System.nanoTime() - started);
             return;
         }
         boolean direct = size > 256;
@@ -391,7 +490,7 @@ final class Column {
             }
         ChunkLayout.writeLength(out, used / 8);
         out.write(packed, 0, used);
-        ProjectionStats.encodeNs.add(System.nanoTime() - started);
+        if (measure) ProjectionStats.encodeNs.add(System.nanoTime() - started);
     }
 
     private volatile OreSurface surface;
@@ -405,9 +504,10 @@ final class Column {
         return current;
     }
 
-    int state(int index, Int2IntOpenHashMap edits) {
-        if (edits != null) {
-            int value = edits.getOrDefault(index, -1);
+    int state(int index, Int2IntOpenHashMap[] edits) {
+        int section = index >>> 12;
+        if (edits != null && section < edits.length && edits[section] != null) {
+            int value = edits[section].getOrDefault(index, -1);
             if (value >= 0) return value;
         }
         return state(index);

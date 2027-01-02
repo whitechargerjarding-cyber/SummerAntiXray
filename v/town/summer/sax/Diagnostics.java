@@ -5,12 +5,31 @@ import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
 
+import java.util.UUID;
+
 /** 准星选点归玩家区域线程，查询和跟踪归目标连接的 Netty 线程。诊断不会触发补发。 */
 final class Diagnostics {
     private static final int REACH = 6;
     private static final int MAX_PROBE_DISTANCE = 256;
 
     private Diagnostics() {}
+
+    // 命令发起、连接取样和管理员收图分属不同回调。
+    record Request(UUID id, View view, Object ticker, long world) {
+        Request(UUID id, View view) {
+            this(id, view, view.ticker, view.worldEpoch);
+        }
+
+        boolean current() {
+            return !view.closed && view.plugin.sessions.get(id) == view
+                    && view.ticker == ticker && view.worldEpoch == world;
+        }
+    }
+
+    static boolean allowed(Player admin, Player target) {
+        return admin.isOnline() && admin.hasPermission("summerantixray.admin")
+                && target != null && admin.canSee(target);
+    }
 
     static void point(SummerAntiXray plugin, CommandSender sender, String[] args) {
         boolean inspect = args[0].equalsIgnoreCase("inspect");
@@ -60,25 +79,31 @@ final class Diagnostics {
 
     private static void query(SummerAntiXray plugin, CommandSender sender, Player target,
                               int x, int y, int z, boolean inspect) {
+        if (sender instanceof Player admin && !allowed(admin, target)) {
+            admin.sendMessage("找不到这名在线玩家。");
+            return;
+        }
         View view = target == null ? null : plugin.sessions.get(target.getUniqueId());
         if (view == null || view.closed || view.ctx == null) {
             sender.sendMessage("目标离线或网络保护未接入。");
             return;
         }
 
-        var id = target.getUniqueId();
-        String dimension = view.dimension;
+        var request = new Request(target.getUniqueId(), view);
         String prefix = (inspect ? "SAX_INSPECT " : "SAX_WHY ")
                 + target.getName() + " (" + x + ", " + y + ", " + z + ") ";
         view.ctx.executor().execute(() -> {
-            boolean current = plugin.sessions.get(id) == view && !view.closed
-                    && dimension.equals(view.dimension);
-            String result = current ? describe(view, x, y, z, inspect) : "连接或世界已发生变化，请重查。";
+            String result = request.current() ? describe(view, x, y, z, inspect) : null;
             if (!plugin.owner.isEnabled()) return;
             if (sender instanceof Player player) {
-                player.getScheduler().run(plugin.owner, task -> player.sendMessage(prefix + result), null);
+                player.getScheduler().run(plugin.owner, task -> {
+                    if (!allowed(player, target)) return;
+                    player.sendMessage(result != null && request.current()
+                            ? prefix + result : "连接或世界已发生变化，请重查。");
+                }, null);
             } else {
-                plugin.owner.getLogger().info(prefix + result);
+                plugin.owner.getLogger().info(result != null && request.current()
+                        ? prefix + result : "连接或世界已发生变化，请重查。");
             }
         });
         if (!(sender instanceof Player)) sender.sendMessage("诊断结果见服务端日志。");
@@ -107,6 +132,12 @@ final class Diagnostics {
         int id = column.get(index);
         if (id < 0) return "缺少区块快照。";
         int mask = view.plugin.ores.mask(view.dimension)[id];
+        if (view.caves != null && CaveMask.air(id)) {
+            boolean filled = view.caves.hidden(column, index);
+            return "快照=" + Block.stateById(id) + " 插件投影="
+                    + Block.stateById(filled ? CaveMask.filler(y) : id)
+                    + (filled ? " 洞穴遮蔽" : " 空气原样通过");
+        }
         if (mask == 0) return "非保护目标，普通方块原样通过。快照不跟踪同遮挡形状的普通替换。";
         int shown = column.disclosed.contains(index) ? id : Hosts.cover(column.records, index, id, mask);
         String states = "快照=" + Block.stateById(id) + " 插件投影=" + Block.stateById(shown);

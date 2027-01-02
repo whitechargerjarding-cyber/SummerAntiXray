@@ -1,5 +1,5 @@
 name: SummerAntiXray
-version: 3.2.0-rc3
+version: 4.0.0-lab5
 author: 三明治
 main: town.summer.bootstrap.SummerPlugin
 description: 基于通视判断的矿石网络隐藏与可选新世界生成保护
@@ -9,12 +9,15 @@ load: STARTUP
 commands:
   sax:
     description: 查看帮助和实际保护范围
-    usage: /sax [status|why|inspect|update]
+    usage: /sax [status|doctor|lens|why|inspect|update|trail|replay|case]
     permission: summerantixray.admin
   saxstats:
     description: 查看接入、缓存和延迟诊断
     permission: summerantixray.stats
 permissions:
+  summerantixray.review:
+    description: 查看采矿记录与回放、限制登录和人工确认违规回收
+    default: op
   summerantixray.admin:
     description: 查看 SummerAntiXray 状态和诊断
     default: op

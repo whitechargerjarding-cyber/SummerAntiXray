@@ -12,6 +12,7 @@ import io.papermc.paper.network.ChannelInitializeListenerHolder;
 import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
 
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.world.level.EmptyBlockGetter;
 import net.minecraft.world.level.block.*;
@@ -27,6 +28,7 @@ import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.craftbukkit.CraftServer;
 import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
+import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
@@ -59,6 +61,10 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
     private Compatibility compatibility;
     private boolean joint;
     private boolean network;
+    CavePackets cavePackets;
+    private MiningWatch mining;
+    private MiningCases cases;
+    private MiningReplay replay;
     private volatile boolean listening;
     private String conflict;
     private Set<String> worlds = Set.of("all");
@@ -86,6 +92,15 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             compatibility.checkNetwork(owner.getServer());
             if (joint) Hosts.install(owner);
             loadSettings();
+            try {
+                var store = new MiningCases(owner);
+                store.load();
+                cases = store;
+                replay = new MiningReplay(owner);
+                owner.getServer().getPluginManager().registerEvents(replay, owner);
+            } catch (IOException | RuntimeException ex) {
+                owner.getLogger().log(Level.SEVERE, "采矿案件不可用，请检查数据目录。", ex);
+            }
             budget = new Budget();
             if (!network) {
                 owner.getLogger().info("网络保护已按配置关闭。");
@@ -99,6 +114,10 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
                 }
             }
             enableNetwork();
+            if (cases != null) {
+                mining = new MiningWatch(this, joint);
+                owner.getServer().getPluginManager().registerEvents(mining, owner);
+            }
         } catch (Exception | LinkageError failure) {
             Throwable cause = failure;
             while (cause.getCause() != null && cause != cause.getCause()) cause = cause.getCause();
@@ -120,6 +139,13 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             throw new IllegalArgumentException("enabled 必须为 true 或 false");
         }
         network = config.getBoolean("enabled", true);
+        if (network && config.getBoolean("cave-mask", false)) {
+            try {
+                cavePackets = new CavePackets();
+            } catch (NoSuchMethodException | LinkageError unsupported) {
+                owner.getLogger().warning("缺少洞穴遮蔽所需的数据包接口，保留矿石保护。" + unsupported.getMessage());
+            }
+        }
         if (config.contains("worlds")) worlds = readWorlds(config);
         ores = new Ores(owner);
     }
@@ -152,12 +178,20 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
         owner.getLogger().info("网络拦截器已注册，等待玩家接入。" + ores.description);
     }
 
+    // 草丛的选择框能被准星选中，但不是实心墙。按注册名列举，避免放行树叶、草方块或未知方块。
+    private static final Set<String> THIN_PLANTS = Set.of(
+            "short_grass", "tall_grass", "fern", "large_fern", "vine", "cave_vines",
+            "cave_vines_plant", "seagrass", "tall_seagrass");
+
     // PASS 可直接穿过，非空包围盒需要精测。其余状态用 null 表示整格遮挡。
     private static AABB[] occlusionShape(BlockState state) {
         var block = state.getBlock();
         if (state.isAir() || state.is(Blocks.WATER) || state.is(Blocks.GLASS)
                 || state.is(Blocks.GLASS_PANE) || block instanceof StainedGlassBlock
                 || block instanceof StainedGlassPaneBlock) return PASS;
+        var key = BuiltInRegistries.BLOCK.getKey(block);
+        if (key != null && "minecraft".equals(key.getNamespace()) && THIN_PLANTS.contains(key.getPath()))
+            return PASS;
         if (block instanceof FenceGateBlock && state.getValue(FenceGateBlock.OPEN)) return PASS;
 
         if (block instanceof SlabBlock || block instanceof StairBlock || block instanceof FenceBlock
@@ -201,6 +235,7 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             player.kickPlayer("SAX 未接入此连接，请重新连接并检查插件冲突。");
             return;
         }
+        if (mining != null) view.history = mining.attach(player.getUniqueId());
         sessions.put(player.getUniqueId(), view);
         watch(player, view, channel);
     }
@@ -297,13 +332,18 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
     public void quit(PlayerQuitEvent event) {
         // 返回配置阶段并不一定断开连接。保留管道保护，新登录包负责清空旧视图。
         var player = (CraftPlayer) event.getPlayer();
-        var handler = player.getHandle().connection.connection.channel.pipeline().get(HANDLER);
-        if (handler instanceof View view) sessions.remove(player.getUniqueId(), view);
-        else sessions.computeIfPresent(player.getUniqueId(), (id, view) -> view.closed ? null : view);
+        var channel = player.getHandle().connection.connection.channel;
+        var id = player.getUniqueId();
+        View view = sessions.get(id);
+        // 断线时 Netty 往往已移除 handler。核对原通道，避免漏存历史或误删新连接。
+        if (view != null && view.ctx != null && view.ctx.channel() == channel && sessions.remove(id, view)) {
+            if (mining != null) mining.detach(id, player.getName(), view.history);
+        }
     }
 
     @Override
     public void onDisable() {
+        if (replay != null) replay.clear();
         if (listening) ChannelInitializeListenerHolder.removeListener(HOOK);
         listening = false;
         for (View v : sessions.values()) v.close();
@@ -321,11 +361,6 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             this.column = column;
         }
 
-        boolean matches(byte[] raw, int low, int sections, int[] hosts) {
-            return column.hosts == hosts && column.minimum == low
-                    && column.slices.length == sections && Arrays.equals(column.raw, raw);
-        }
-
         // 查表和加引用之间，最后一个持有者可能已经卸载该列，不能复活零引用条目。
         synchronized boolean retain() {
             if (refs <= 0) return false;
@@ -339,16 +374,31 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
         Shared old = cache.get(key);
         // 列的原始字节和宿主快照都不能变。解析时不持锁，只有引用计数需要互斥。
         long start = System.nanoTime();
-        boolean match = old != null && old.matches(raw, low, sections, hosts);
+        boolean match = old != null && old.column.matches(raw, low, sections, hosts);
         compareNs.add(System.nanoTime() - start);
         if (match && old.retain()) {
             hits.increment();
             return old;
         }
-        Shared fresh = new Shared(new Column(raw, low, ores.mask(key.dimension()), hosts, sections));
+        var column = new Column(raw, low, ores.mask(key.dimension()), hosts, sections, true, () -> {
+            Shared ready = cache.get(key);
+            return ready != null && ready != old ? ready.column : null;
+        });
+        Shared fresh = new Shared(column);
         builds.increment();
         fresh.refs = 1;
-        cache.put(key, fresh);
+        // 首包可能在多条连接上并发编码。不要等待其他 Netty 线程，也不要覆盖已完成的同一快照。
+        Shared winner = cache.putIfAbsent(key, fresh);
+        if (winner == null) return fresh;
+        // 同一个段数组只会来自已核对整份原包和宿主记录的快照。
+        if (winner != old
+                && (winner.column.slices == column.slices || winner.column.matches(raw, low, sections, hosts))
+                && winner.retain()) {
+            concurrentBuilds.increment();
+            return winner;
+        }
+        // 不同的投影不能混用。即使另一条连接抢先替换，本次仍可安全持有自己的列。
+        cache.replace(key, winner, fresh);
         return fresh;
     }
 
@@ -401,10 +451,17 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             sender.sendMessage("SAX_VIEW attached=" + live + "/" + players
                     + " masks=" + projected + " restores=" + restored + " errors=" + errors
                     + " targets=" + ores.enabled.keySet());
+            if (cavePackets != null)
+                sender.sendMessage("SAX_CAVES initial=" + CaveView.initial + " hide=" + CaveView.hides
+                        + " reveal=" + CaveView.reveals + " packets=" + CaveView.packets + " passes=" + CaveView.passes
+                        + " planes=" + CaveView.checks + " us=" + CaveView.time.sum() / 1000);
             sender.sendMessage("SAX_GEN " + generation(true) + " snapshots=" + Hosts.live.size());
             return;
         }
         sender.sendMessage(networkStatus(!active.isEmpty(), live, covered, players));
+        if (cavePackets != null && active.contains("minecraft:overworld"))
+            sender.sendMessage("洞穴遮蔽实验已启用。仅处理主世界 Y<16 的部分无光空气，当前接入 "
+                    + sessions.values().stream().filter(v -> v.caves != null && !v.closed).count() + " 人。");
         if (errors.sum() != 0) sender.sendMessage("曾出现投影错误，请查看控制台 SAX projection failed 记录。");
         String range = active.isEmpty() ? "无" : String.join("、", active);
         sender.sendMessage("网络范围为 " + range + "。目标为" + ores.description);
@@ -451,16 +508,54 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             return true;
         }
         String action = args.length == 0 ? "" : args[0];
+        if (action.equalsIgnoreCase("replay")) {
+            if (replay == null) sender.sendMessage("采矿回放尚未就绪，请检查案件目录。");
+            else replay.command(sender,args,mining,cases);
+            return true;
+        }
+        if (action.equalsIgnoreCase("case") || action.equalsIgnoreCase("trail")) {
+            if (cases == null) sender.sendMessage("挖矿审核尚未就绪。");
+            else if (!sender.hasPermission("summerantixray.review")) sender.sendMessage("缺少案件审核权限。");
+            else if (action.equalsIgnoreCase("case")) cases.command(sender, args, mining);
+            else if (mining == null) sender.sendMessage("网络保护未接入，采矿观察未运行。");
+            else {
+                Player p = args.length == 2 ? owner.getServer().getPlayerExact(args[1]) : null;
+                if (p == null) sender.sendMessage("/sax trail <在线玩家>");
+                else sender.sendMessage(mining.report(p.getUniqueId()));
+            }
+            return true;
+        }
         if (action.equalsIgnoreCase("why") || action.equalsIgnoreCase("inspect")) {
             Diagnostics.point(this, sender, args);
+        } else if (action.equalsIgnoreCase("lens")) {
+            ProjectionLens.show(this, sender, args);
         } else if (action.equalsIgnoreCase("update")) {
             rules.update(sender, args);
+        } else if (args.length == 1 && action.equalsIgnoreCase("doctor")) {
+            status(sender, false);
+            if (!listening) {
+                sender.sendMessage("拦截器未注册，跳过编码自检。");
+            } else {
+                try {
+                    int count = Doctor.verify(ores);
+                    sender.sendMessage("编码自检通过，" + count + " 个矿石状态和 4 个普通方块。"
+                            + "仅检查内存样本，实际下发请用 /sax inspect。");
+                } catch (RuntimeException | LinkageError e) {
+                    sender.sendMessage("编码自检失败，请检查核心与插件版本。详情见控制台。");
+                    owner.getLogger().log(Level.WARNING, "SAX doctor", e);
+                }
+            }
         } else if (args.length == 1 && action.equalsIgnoreCase("status")) {
             status(sender, false);
+            if (mining != null) sender.sendMessage("挖矿观察中，参考格 " + mining.references()
+                    + "，人工确认回收" + (cases.reclaim ? "开启" : "关闭") + "。/sax case");
+            else sender.sendMessage(cases == null ? "采矿案件不可用，请检查日志。" : "采矿观察未运行，已有案件仍生效。/sax case");
         } else {
-            sender.sendMessage("/sax status 查看保护范围。/sax why <玩家> <x> <y> <z> 诊断矿物。"
+            sender.sendMessage("/sax status 查看保护范围。/sax doctor 自检。/sax lens [玩家] [Y] 对比矿层。/sax why <玩家> <x> <y> <z> 诊断矿物。"
                     + "/sax inspect 对准方块跟踪 30 秒，也可指定玩家和坐标。/saxstats"
                     + " 查看详细诊断。配置修改后重启生效。");
+            if (MiningReplay.allowed(sender))
+                sender.sendMessage("/sax trail <玩家> 查看采矿。/sax replay <玩家或案号> 回放。/sax case 审核。");
         }
         return true;
     }
@@ -471,10 +566,17 @@ public final class SummerAntiXray implements SummerPlugin.Network, Listener {
             return List.of();
         if (args.length == 1) {
             String prefix = args[0].toLowerCase(Locale.ROOT);
-            return List.of("status", "inspect", "why").stream().filter(s -> s.startsWith(prefix)).toList();
+            List<String> options = MiningReplay.allowed(sender)
+                    ? List.of("status","doctor","lens","inspect","why","trail","case","replay")
+                    : List.of("status","doctor","lens","inspect","why");
+            return options.stream().filter(s -> s.startsWith(prefix)).toList();
+        }
+        if (args.length == 2 && args[0].equalsIgnoreCase("replay") && MiningReplay.allowed(sender)) {
+            String prefix = args[1].toLowerCase(Locale.ROOT);
+            return MiningReplay.CONTROLS.stream().filter(s -> s.startsWith(prefix)).toList();
         }
         if (args.length == 2 && (args[0].equalsIgnoreCase("why")
-                || args[0].equalsIgnoreCase("inspect"))) return null;
+                || args[0].equalsIgnoreCase("lens") || args[0].equalsIgnoreCase("inspect"))) return null;
         return List.of();
     }
 }

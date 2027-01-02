@@ -11,12 +11,13 @@
          if ((i & ~INDEX) != 0) throw new IllegalStateException("height");
 --- a/Projection.java
 +++ b/Projection.java
-@@ -57,7 +57,7 @@
+@@ -59,8 +59,8 @@
          if (packet instanceof ClientboundBlockUpdatePacket p) return new Delta(owner, owner.mask).project(p);
          if (packet instanceof ClientboundSectionBlocksUpdatePacket p) return new Delta(owner, owner.mask).project(p);
          if (packet instanceof ClientboundForgetLevelChunkPacket p) {
 -            owner.forget(p.pos().x(), p.pos().z());
 +            owner.forget(p.pos().x, p.pos().z);
-         } else if (packet instanceof ClientboundPlayerPositionPacket) {
+         } else if (packet instanceof ClientboundPlayerPositionPacket position) {
+             if (owner.caves != null) owner.caves.teleport(owner.plugin.cavePackets.destination(position));
              // 先阻止传送前的结果发布，下一次玩家回调再决定是否重算。
              owner.latest = null;

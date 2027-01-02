@@ -39,6 +39,23 @@ final class Ores {
     final Map<String, Block> enabled = new LinkedHashMap<>();
     final String description;
 
+    static BitSet miningStates() {
+        BitSet ids = new BitSet();
+        for (Block ore : ORES)
+            for (var state : ore.getStateDefinition().getPossibleStates()) ids.set(Block.getId(state));
+        return ids;
+    }
+
+    static boolean scarce(int id) {
+        return id == Block.getId(DIAMOND_ORE.defaultBlockState())
+                || id == Block.getId(DEEPSLATE_DIAMOND_ORE.defaultBlockState())
+                || id == Block.getId(ANCIENT_DEBRIS.defaultBlockState());
+    }
+
+    static String nameOf(int state) {
+        return BuiltInRegistries.BLOCK.getKey(Block.stateById(state).getBlock()).getPath();
+    }
+
     Ores(JavaPlugin plugin) {
         var config = plugin.getConfig();
         if (!config.isList("targets"))

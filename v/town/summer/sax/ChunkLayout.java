@@ -14,6 +14,15 @@ final class ChunkLayout {
     private static final int FIXED_ARRAYS = 770;
     private static final int TWO_COUNTERS = 775;
 
+    static void writeCounters(ByteArrayOutputStream out, int count) {
+        out.write(count >>> 8);
+        out.write(count);
+        if (PROTOCOL >= TWO_COUNTERS) {
+            out.write(0);
+            out.write(0);
+        }
+    }
+
     static void skipCounters(ByteBuffer in) {
         in.getShort();
         if (PROTOCOL >= TWO_COUNTERS) in.getShort();

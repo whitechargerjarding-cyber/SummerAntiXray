@@ -43,14 +43,14 @@ final class Tracked {
     private OreSurface local = OreSurface.EMPTY;
     private OreSurface surface = OreSurface.EMPTY;
     int[] exposed = Column.EMPTY;
-    byte[] faces = surface.faces();
+    byte[] faces = surface.faces;
 
     // 邻列变化不影响本列内完全封闭的判定。尚未复核边缘时，保留这些边缘候选。
     int[] openingCandidates() {
         if (validated == border) return exposed;
         Edit edit = lastEdit;
         if (validated < 0 || (edit != null && edit.revision > validated)) return null;
-        return local.positions();
+        return local.positions;
     }
 
     void refreshExposure(SummerAntiXray plugin, Sight sight) {
@@ -66,9 +66,43 @@ final class Tracked {
             local = local.refresh(this, plugin, changed);
         }
         surface = local.filterBorders(this, sight, surface, changed);
-        exposed = surface.positions();
-        faces = surface.faces();
+        exposed = surface.positions;
+        faces = surface.faces;
         validated = revision;
+    }
+
+    // 遮挡体只用于否决。跨列的墙体也可能改变，必须核对整个视图的地形修订。
+    private long[] shadows;
+    private long shadowRevision, shadowGeometry;
+
+    boolean buried(Sight sight, int section, int x, int y, int z, long revision, long geometry) {
+        double dx = sight.ox - x, dy = sight.oy - y, dz = sight.oz - z;
+        double distance = Math.max(Math.abs(dx - 8), Math.max(Math.abs(dy - 8), Math.abs(dz - 8)));
+        if (distance < 20 || distance > 16384) return false;
+
+        int bounds = surface.bounds(section);
+        if (shadows != null) {
+            if (shadowRevision != revision || shadowGeometry != geometry) {
+                Arrays.fill(shadows, 0);
+                shadowRevision = revision;
+                shadowGeometry = geometry;
+            }
+            long box = shadows[section];
+            if (box != 0 && SectionOcclusion.covers(box, dx, dy, dz, bounds)) {
+                sight.reusedBoxes++;
+                return true;
+            }
+        }
+
+        long box = SectionOcclusion.prove(sight, x, y, z, bounds);
+        if (box == 0) return false;
+        if (shadows == null) {
+            shadows = new long[shared.column.slices.length];
+            shadowRevision = revision;
+            shadowGeometry = geometry;
+        }
+        shadows[section] = box;
+        return true;
     }
 
     long localPass = -1;
@@ -91,8 +125,12 @@ final class Tracked {
 
     // 只记录共享索引中没有的新增矿位，和共享索引一样按高度排列。
     volatile int[] additions = Column.EMPTY;
-    volatile Int2IntOpenHashMap edits;
+    // 单块和段更新都只写一个高度段。未编辑的段保留原切片，射线可直接读调色板。
+    volatile Int2IntOpenHashMap[] edits;
     volatile int[] records;
+    CaveView.Layer[] caves;
+    short[][] caveWalls;
+    java.util.BitSet lamps;
 
     Tracked(Key k, Shared ref) {
         worldKey = k;

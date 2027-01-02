@@ -2,7 +2,7 @@ package town.summer.sax;
 
 /** Pure sampling policy. Does not know about players, world access, or packet publication. */
 public final class RayKernel implements Sight.Rule {
-    private static boolean shadows(double dx, double dy, double dz, double x, double y, double z) {
+    static boolean shadows(double dx, double dy, double dz, double x, double y, double z) {
         double t =
                 Math.abs(dx) >= Math.abs(dy) && Math.abs(dx) >= Math.abs(dz)
                         ? x / dx
